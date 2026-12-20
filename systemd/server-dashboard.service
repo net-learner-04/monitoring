@@ -1,0 +1,19 @@
+[Unit]
+Description=Server Monitor read-only dashboard
+After=server-monitor.service
+
+[Service]
+WorkingDirectory=/opt/server-monitor
+User=server-monitor
+Group=server-monitor
+ExecStart=/opt/server-monitor/.venv/bin/gunicorn --bind 127.0.0.1:8080 --workers 1 --threads 2 web.app:app
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+InaccessiblePaths=-/opt/server-monitor/.env -/opt/server-monitor/log
+
+[Install]
+WantedBy=multi-user.target
