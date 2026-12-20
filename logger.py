@@ -1,23 +1,17 @@
-import logging as log
-import os
+import logging
 from logging.handlers import TimedRotatingFileHandler
 
-
-def mkdir_log():
-    '''A function that creates a log directory.'''
-    os.makedirs(os.path.join(os.path.dirname(__file__), "log"), exist_ok=True)
+from config import BASE
 
 
-mkdir_log()
-
-handler = TimedRotatingFileHandler(
-    filename=os.path.join(os.path.dirname(__file__), "log", "server.log"),
-    when="midnight",
-    backupCount=7
-)
-
-log.basicConfig(
-    handlers=[handler],
-    level=log.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s"
-)
+def configure():
+    directory = BASE / "log"
+    directory.mkdir(exist_ok=True)
+    handler = TimedRotatingFileHandler(
+        directory / "server.log", when="midnight", backupCount=7, encoding="utf-8"
+    )
+    logging.basicConfig(
+        handlers=[handler, logging.StreamHandler()],
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+    )
