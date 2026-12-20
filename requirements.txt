@@ -1,4 +1,3 @@
-psutil
-requests
-python-dotenv
-schedule
+psutil>=5.9
+requests>=2.31
+python-dotenv>=1.0
