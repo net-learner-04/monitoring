@@ -4,7 +4,6 @@ import logging
 import os
 import socket
 from datetime import datetime, timezone
-from urllib.parse import urlsplit
 
 import requests
 
@@ -29,9 +28,6 @@ def discord_format(items):
         "description": "\n".join(f"**{i['name']}**   {i['text']}" for i in items),
         "timestamp": datetime.fromtimestamp(items[-1]["time"], timezone.utc).isoformat(),
     }
-    url = os.getenv("DASHBOARD_URL", "").strip()
-    if url.startswith(("https://", "http://")) and urlsplit(url).hostname:
-        embed["author"]["url"] = url
     return {"embeds": [embed], "allowed_mentions": {"parse": []}}
 
 
