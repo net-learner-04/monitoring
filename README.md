@@ -12,18 +12,20 @@ cd monitoring
 sudo ./setup.sh
 ```
 
+During interactive setup, enter the **Discord webhook URL** (hidden) and **dashboard URL** (optional, including `https://` or `http://`). Press Enter to keep an existing value or leave a new one empty. Setup saves both settings in `/opt/server-monitor/.env` with mode `600` and prints the path. Rerun `sudo ./setup.sh` to change either value. No extra copy of the webhook is written to the checkout.
+
 The installer copies the application into `/opt/server-monitor`, installs Python dependencies in a virtual environment, creates the service account and enables both systemd units at boot. It starts the services and checks for a new sample and a working dashboard API. The dashboard runs as the unprivileged `server-monitor` user on [127.0.0.1:8080](http://127.0.0.1:8080).
 
 | Command | Behavior |
 | --- | --- |
 | `sudo ./setup.sh --collector-only` | Skip the web dependencies and dashboard unit. Leave an existing dashboard installed. |
-| `sudo ./setup.sh --discord` | Prompt for the webhook URL without echoing it. Press Enter to keep the current setting. |
+| `sudo ./setup.sh --discord` | Prompt only for the webhook URL and keep the current dashboard link. |
 | `sudo ./setup.sh --tailscale` | Enable private HTTPS on a signed-in Tailscale host. Existing Serve routes are left alone. |
-| `sudo ./setup.sh --discord --tailscale` | Set up both integrations during installation. |
+| `sudo ./setup.sh --discord --tailscale` | Prompt for just the webhook, then configure Tailscale Serve. |
 
 ### Configuration and updates
 
-On first installation the script copies `config.py` and any local `.env` from your checkout and imports an existing `monitor.db` using SQLite backup. Existing files in `/opt/server-monitor` take precedence. Discord is optional. Only the collector reads `/opt/server-monitor/.env`, which is restricted to root.
+On first installation the script copies `config.py` and any local `.env` from your checkout and imports an existing `monitor.db` using SQLite backup. Existing files in `/opt/server-monitor` take precedence. Without a terminal the default installer skips the prompts and uses existing values or the empty template. The `--discord` option requires a terminal. Discord is optional. Only the collector reads `/opt/server-monitor/.env`, which is restricted to root.
 
 Edit `/opt/server-monitor/config.py` to change service names, thresholds, ports or TLS hosts. Edit `/opt/server-monitor/.env` for `DISCORD_WEBHOOK` and the optional `DASHBOARD_URL` link in Discord. Restart the collector after changes.
 
