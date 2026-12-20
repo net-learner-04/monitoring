@@ -1,130 +1,156 @@
-import logging as log
-import time, signal, json
-import schedule
-import logger as logger
+"""Run the Linux collector independently of the optional dashboard."""
+import logging
+import os
+import signal
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from dotenv import load_dotenv
+
+import alert
+import config
 import db
-from alert import (
-    boot_time_check, update_boot_time,
-    send_alert_batch, send_recovery_batch,
-    send_weekly_summary,
-)
-from check import (
-    server_status_check, service_status_check,
-    ssl_expiry_check, disk_trend_check,
-    listening_port_check, security_updates_alert_check,
-)
-from config import DEBOUNCE_COUNT, INTERVALS
-
-running = True
-consecutive_counts = {}
+import incident
+import logger
+from checks import network, resource, service, system
+from incident import Reading
 
 
-def handle_signal(signum, frame):
-    global running
-    log.info(f"Signal {signum} received, shutting down gracefully...")
-    running = False
+def process_services(conn, rows, now):
+    for row in rows:
+        name = row["name"]
+        key = "service:" + name
+        healthy = row["status"] == "active"
+        if row["action"] == "Automatic restart":
+            active = conn.execute("SELECT 1 FROM incidents WHERE key=? AND resolved_at IS NULL",
+                                  (key,)).fetchone()
+            if not active:
+                incident.event(conn, now, key, name, "restored", "Active after automatic restart")
+                continue
+        detail = row["action"] or row["status"].capitalize()
+        incident.update(conn, Reading(key, name, "normal" if healthy else "critical",
+                                      detail=detail), now)
 
 
-def check_resources():
-    '''Function that runs resource checks, applies the debounce/severity logic,
-    and dispatches new-problem / recovery alerts. Also handles reboot detection.'''
-    global consecutive_counts
+def process_check(conn, name, data, now):
+    if name in ("live", "system"):
+        incident.resources(conn, data, now)
+        if name == "system":
+            previous = db.get(conn, "boot_epoch")
+            if previous is not None and abs(previous - data["boot"]) > 2:
+                incident.event(conn, now, "reboot", "System", "reboot", "Boot time changed")
+            db.put(conn, "boot_epoch", data["boot"])
+    elif name == "services":
+        process_services(conn, data, now)
+    elif name == "ports":
+        for row in data:
+            port, ok = row["port"], row["listening"]
+            incident.update(conn, Reading(f"port:{port}", f"TCP {port}",
+                                          "normal" if ok else "critical",
+                                          detail="Listening" if ok else "Not listening"), now)
+    elif name == "certificates":
+        for row in data:
+            host = row["host"]
+            incident.update(conn, Reading("ssl:" + host, host, row["severity"],
+                                          detail=row["detail"]), now)
+    elif name == "security" and data["count"] is not None:
+        count = data["count"]
+        level = "warning" if count >= config.SECURITY_UPDATE_WARNING_COUNT else "normal"
+        incident.update(conn, Reading("security", "Security updates", level,
+                                      detail=f"{count} pending"), now)
+    elif name == "forecast" and data is not None:
+        days = data["days"]
+        soon = days is not None and days <= config.FORECAST_DAYS
+        detail = f"Full in {days:.1f} days" if soon else "Capacity stable"
+        incident.update(conn, Reading("forecast", "Disk forecast", "warning" if soon else "normal",
+                                      detail=detail), now)
 
-    current_items = {item["key"]: item for item in server_status_check()}
-    active_issues = json.loads(db.get_state("active_issues", "{}"))
 
-    newly_confirmed = []
-    newly_resolved = []
+def save(name, data, now):
+    with db.connect() as conn:
+        db.put(conn, name, data)
+        db.put(conn, name + "_at", now)
+        process_check(conn, name, data, now)
 
-    for key in set(consecutive_counts) | set(current_items):
-        if key in current_items:
-            consecutive_counts[key] = consecutive_counts.get(key, 0) + 1
-            if consecutive_counts[key] >= DEBOUNCE_COUNT and key not in active_issues:
-                active_issues[key] = current_items[key]
-                newly_confirmed.append(current_items[key])
+
+def maintenance(name, now):
+    with db.connect() as conn:
+        if name == "history":
+            db.record_metrics(conn, now)
+        elif name == "maintenance":
+            db.prune(conn, now)
         else:
-            if key in active_issues:
-                newly_resolved.append(active_issues.pop(key))
-            consecutive_counts[key] = 0
-
-    db.set_state("active_issues", json.dumps(active_issues))
-
-    if newly_confirmed:
-        send_alert_batch(newly_confirmed)
-    if newly_resolved:
-        send_recovery_batch(newly_resolved)
-
-    if boot_time_check():
-        if db.get_state("last_boot") is not None:
-            send_alert_batch([{
-                "key": "SERVER_REBOOT",
-                "message": "SERVER: Reboot detected.",
-                "severity": "warning",
-            }])
-        update_boot_time()
+            data = system.forecast(conn, now)
+            db.put(conn, "forecast", data)
+            process_check(conn, "forecast", data, now)
 
 
-def check_services():
-    '''Function that runs the service check. Service events are self-resolving
-    (restart succeeds or fails within the same run), so they bypass the debounce
-    system and are reported immediately.'''
-    items = service_status_check()
-    if items:
-        send_alert_batch(items)
-
-
-def check_ports():
-    '''Function that checks expected listening ports. No debounce - a closed
-    port is immediately actionable, unlike a resource spike.'''
-    items = listening_port_check()
-    if items:
-        send_alert_batch(items)
-
-
-def check_ssl():
-    items = ssl_expiry_check()
-    if items:
-        send_alert_batch(items)
-
-
-def check_disk_trend():
-    items = disk_trend_check()
-    if items:
-        send_alert_batch(items)
-
-
-def check_security_updates():
-    items = security_updates_alert_check()
-    if items:
-        send_alert_batch(items)
-
-
-def weekly_summary():
-    send_weekly_summary()
-
-
-def main_loop():
-    signal.signal(signal.SIGTERM, handle_signal)
-    signal.signal(signal.SIGINT, handle_signal)
-
+def run(stop):
     db.init_db()
-
-    schedule.every(INTERVALS["resource"]).seconds.do(check_resources)
-    schedule.every(INTERVALS["service"]).seconds.do(check_services)
-    schedule.every(INTERVALS["port"]).seconds.do(check_ports)
-    schedule.every(INTERVALS["resource"]).seconds.do(check_disk_trend)
-    schedule.every(INTERVALS["ssl"]).seconds.do(check_ssl)
-    schedule.every(INTERVALS["security"]).seconds.do(check_security_updates)
-    schedule.every(INTERVALS["summary"]).seconds.do(weekly_summary)
-
-    log.info("Server monitoring daemon started.")
-
-    while running:
-        schedule.run_pending()
-        time.sleep(1)
-
-    log.info("Server monitoring daemon stopped.")
+    now = int(time.time())
+    with db.connect() as conn:
+        # A monitoring gap cannot count toward continuous over-threshold time.
+        db.put(conn, "pending", {})
+        db.prune(conn, now)
+    sampler = resource.Sampler()
+    tasks = {"live": sampler.sample, "system": resource.system, "ports": network.ports,
+             "services": service.services, "certificates": network.certificates,
+             "security": system.security}
+    due = {name: 0 for name in config.INTERVALS}
+    due["live"] = time.monotonic() + 1
+    due["history"] = due["forecast"] = time.monotonic() + 2
+    due["delivery"] = 0
+    pending = {}
+    backoff = 5
+    logging.info("Collector started")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        while not stop.is_set():
+            tick, now = time.monotonic(), int(time.time())
+            for name, future in list(pending.items()):
+                if not future.done():
+                    continue
+                del pending[name]
+                try:
+                    result = future.result()
+                    if name == "delivery":
+                        due[name] = tick + (2 if result else backoff)
+                        backoff = 5 if result else min(300, backoff * 2)
+                    else:
+                        save(name, result, now)
+                except Exception:
+                    logging.exception("Background task failed (%s)", name)
+                    due[name] = tick + 60
+            for name in due:
+                if tick < due[name] or name in pending:
+                    continue
+                due[name] = tick + config.INTERVALS.get(name, 2)
+                try:
+                    if name == "delivery":
+                        if os.getenv("DISCORD_WEBHOOK"):
+                            pending[name] = pool.submit(alert.deliver)
+                    elif name in ("system", "live"):
+                        # psutil tracks CPU deltas per calling thread.
+                        save(name, tasks[name](), now)
+                    elif name in tasks:
+                        pending[name] = pool.submit(tasks[name])
+                    else:
+                        maintenance(name, now)
+                except Exception:
+                    logging.exception("Scheduled task failed (%s)", name)
+            stop.wait(0.5)
+    logging.info("Collector stopped")
 
 
 if __name__ == "__main__":
-    main_loop()
+    if not sys.platform.startswith("linux"):
+        raise SystemExit("The collector requires Linux. Run python -m web.app for the dashboard.")
+    load_dotenv(config.BASE / ".env")
+    logger.configure()
+    if not os.getenv("DISCORD_WEBHOOK"):
+        logging.info("Discord delivery disabled")
+    shutdown = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: shutdown.set())
+    run(shutdown)
