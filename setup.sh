@@ -20,8 +20,11 @@ for option in "$@"; do
 Usage: sudo ./setup.sh [--collector-only] [--discord] [--tailscale]
 
 Install or update Server Monitor in /opt/server-monitor.
+Interactive setup asks for a Discord webhook and dashboard URL by default.
+Press Enter to keep a setting or leave it empty. Without a terminal, setup uses existing files.
+
   --collector-only  Skip dashboard installation. Leave an existing dashboard alone.
-  --discord         Prompt privately for a Discord webhook URL.
+  --discord         Prompt only for the Discord webhook and keep the dashboard URL.
   --tailscale       Enable private HTTPS on an unconfigured Tailscale Serve host.
 HELP
             exit 0 ;;
@@ -97,25 +100,69 @@ fi
 if [[ ! -f $app/config.py ]]; then
     copy_app_file config.py
 fi
-if [[ ! -f $app/.env ]]; then
-    env_file=.env.example
-    if [[ -f .env ]]; then env_file=.env; fi
-    install -m 0600 "$env_file" "$app/.env"
-fi
-chmod 0600 "$app/.env"
-if (( discord )); then
-    "$python" -I - "$app/.env" <<'PY'
+# Keep stdin available for the prompts. Never pass a webhook in command arguments.
+"$python" -I -c '
 import getpass
+import os
+import re
 import sys
+import tempfile
+import warnings
+from pathlib import Path
+from urllib.parse import urlsplit
+
 from dotenv import set_key
 
-url = getpass.getpass("Discord webhook URL (blank to keep current): ").strip()
-if url:
-    if not url.startswith("https://discord.com/api/webhooks/") or any(c.isspace() for c in url):
-        sys.exit("Expected a Discord HTTPS webhook URL.")
-    set_key(sys.argv[1], "DISCORD_WEBHOOK", url)
-PY
-fi
+
+def prompt(label, secret=False):
+    while True:
+        message = f"{label} (Enter to keep or skip): "
+        value = (getpass.getpass(message) if secret else input(message)).strip()
+        if not value:
+            return ""
+        try:
+            url = urlsplit(value)
+            valid = (url.scheme in ("http", "https") and url.hostname
+                     and url.username is None and (url.port is None or url.port > 0)
+                     and not any(c.isspace() for c in value))
+        except ValueError:
+            valid = False
+        if valid and (not secret or re.fullmatch(
+                r"https://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d+/[\w.-]+",
+                value)):
+            return value
+        print(f"Invalid {label}. Try again.")
+
+
+target = Path(sys.argv[1])
+source = target if target.exists() else Path(".env")
+if not source.is_file():
+    source = Path(".env.example")
+
+updates = {}
+if sys.stdin.isatty():
+    warnings.simplefilter("error", getpass.GetPassWarning)
+    try:
+        updates["DISCORD_WEBHOOK"] = prompt("Discord webhook URL", secret=True)
+        if sys.argv[2] != "1":
+            updates["DASHBOARD_URL"] = prompt("Dashboard URL")
+    except (KeyboardInterrupt, EOFError, getpass.GetPassWarning):
+        sys.exit("Input cancelled. No settings were changed.")
+
+# Publish only the finished file, keeping unrelated settings and comments.
+if not target.exists() or any(updates.values()):
+    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+        draft = Path(folder) / ".env"
+        draft.write_bytes(source.read_bytes())
+        for key, value in updates.items():
+            if value:
+                set_key(str(draft), key, value)
+        draft.chmod(0o600)
+        os.replace(draft, target)
+else:
+    target.chmod(0o600)
+print(f"Settings saved to {target} (mode 600).")
+' "$app/.env" "$discord"
 
 if [[ -f monitor.db && ! -e $app/monitor.db ]]; then
     printf 'Importing the existing database from the checkout.\n'
