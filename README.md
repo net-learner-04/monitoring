@@ -7,8 +7,8 @@ A lightweight Linux collector with optional Discord notifications and a private,
 Use a trusted checkout on Linux with systemd, Bash and Python 3.9+ with venv and SQLite support. Stop any manually started `python3 main.py` process first. Review [config.py](config.py) before installation. The collector runs as root and can automatically restart inactive or failed `sshd`, `tailscaled`, `fail2ban` and `firewalld` services. Set `AUTO_RESTART = False` for monitoring only.
 
 ```sh
-git clone https://github.com/net-learner-04/server-monitoring.git
-cd server-monitoring
+git clone https://github.com/net-learner-04/monitoring.git
+cd monitoring
 sudo ./setup.sh
 ```
 
