@@ -4,7 +4,7 @@ A lightweight Linux collector with optional Discord notifications and a private,
 
 ## Quick install
 
-Use a trusted checkout on Linux with systemd, Bash and Python 3.9+ with venv and SQLite support. Stop any manually started `python3 main.py` process first. Review [config.py](config.py) before installation. The collector runs as root and can automatically restart inactive or failed `sshd`, `tailscaled`, `fail2ban` and `firewalld` services. Set `AUTO_RESTART = False` for monitoring only.
+Choose a permanent project directory on a Linux host with systemd, Bash and Python 3.9+ with venv and SQLite support. Stop any manually started collector first. Use a checkout that only trusted administrators can change. The collector runs its Python code as root, including the virtual environment in this directory.
 
 ```sh
 git clone https://github.com/net-learner-04/monitoring.git
@@ -12,75 +12,65 @@ cd monitoring
 sudo ./setup.sh
 ```
 
-During interactive setup, enter the **Discord webhook URL** (hidden) and **dashboard URL** (optional, including `https://` or `http://`). Press Enter to keep an existing value or leave a new one empty. Setup saves both settings in `/opt/server-monitor/.env` with mode `600` and prints the path. Rerun `sudo ./setup.sh` to change either value. No extra copy of the webhook is written to the checkout.
+Review [config.py](config.py) before the first start. By default the collector can automatically restart inactive or failed `sshd`, `tailscaled`, `fail2ban` and `firewalld` services. Set `AUTO_RESTART = False` to monitor without restarting them. Check the expected TCP ports and any TLS hostnames.
 
-The installer copies the application into `/opt/server-monitor`, installs Python dependencies in a virtual environment, creates the service account and enables both systemd units at boot. It starts the services and checks for a new sample and a working dashboard API. The dashboard runs as the unprivileged `server-monitor` user on [127.0.0.1:8080](http://127.0.0.1:8080).
+Setup runs the application **directly from the directory containing setup.sh**. It creates a local Python environment, installs dependencies and sets up the dashboard account. It renders the two service templates with the absolute project path, installs those units under `/etc/systemd/system`, enables startup at boot and verifies fresh data. Keep the checkout in place while the services are running.
+
+| Project path | Contents |
+| --- | --- |
+| `.env` | Optional Discord webhook, mode `600` |
+| `.venv/` | Python and packages |
+| `monitor.db` | SQLite metrics, incidents, notification queue and state |
+| `log/server.log` | Collector logs |
+| `config.py` | Service list, thresholds, ports, schedules and TLS hosts |
+
+### Discord
+
+Setup asks for just the webhook URL, with input hidden. Press Enter to keep the existing webhook or leave it empty for local monitoring. Unattended setup skips the prompt. The installer rewrites the project’s dedicated `.env` with a single setting. Move any unrelated settings elsewhere before running it.
+
+```dotenv
+DISCORD_WEBHOOK=
+```
+
+The hostname in an alert is plain text. The dashboard operates independently of Discord. To disable notifications, clear the value in `.env` and restart the collector.
+
+### Installation options
 
 | Command | Behavior |
 | --- | --- |
-| `sudo ./setup.sh --collector-only` | Skip the web dependencies and dashboard unit. Leave an existing dashboard installed. |
-| `sudo ./setup.sh --discord` | Prompt only for the webhook URL and keep the current dashboard link. |
-| `sudo ./setup.sh --tailscale` | Enable private HTTPS on a signed-in Tailscale host. Existing Serve routes are left alone. |
-| `sudo ./setup.sh --discord --tailscale` | Prompt for just the webhook, then configure Tailscale Serve. |
+| `sudo ./setup.sh` | Install or update the collector and dashboard in this checkout. |
+| `sudo ./setup.sh --collector-only` | Install only the collector. Leave any previous dashboard unit unchanged. |
+| `sudo ./setup.sh --discord` | Require a terminal for the webhook prompt. |
+| `sudo ./setup.sh --tailscale` | Also configure private HTTPS on a signed-in Tailscale host without replacing existing Serve routes. |
 
-### Configuration and updates
+### Updating or moving an installation
 
-On first installation the script copies `config.py` and any local `.env` from your checkout and imports an existing `monitor.db` using SQLite backup. Existing files in `/opt/server-monitor` take precedence. Without a terminal the default installer skips the prompts and uses existing values or the empty template. The `--discord` option requires a terminal. Discord is optional. Only the collector reads `/opt/server-monitor/.env`, which is restricted to root.
+Back up the database and settings first. In the checkout run `git pull --ff-only`, then `sudo ./setup.sh`. Use the full installer when moving both services. It detects the previous collector directory from the installed systemd unit. If the project lacks `.env` or `monitor.db`, it imports the previous webhook or a SQLite snapshot respectively. Existing project files take precedence, even when the local webhook is empty. Check for an older local database before switching.
 
-Edit `/opt/server-monitor/config.py` to change service names, thresholds, ports or TLS hosts. Edit `/opt/server-monitor/.env` for `DISCORD_WEBHOOK` and the optional `DASHBOARD_URL` link in Discord. Restart the collector after changes.
+The previous directory stays intact. Reapply any changes from the previous `config.py` to the checkout before starting. Historical log files remain in the previous directory. Recreate the virtual environment if you move a checkout with an existing `.venv`. The files under `systemd/` are templates, so rerun setup after moving the project. Use systemd drop-ins for persistent unit customizations.
 
 ```sh
-sudo systemctl restart server-monitor
 sudo systemctl status server-monitor server-dashboard
+sudo systemctl restart server-monitor
+sudo systemctl restart server-dashboard
 ```
 
-To update, back up your installed configuration and database. Run `git pull --ff-only` in the checkout and rerun the installer with the same dashboard choice. It refreshes application files and the supplied systemd units. Keep unit customizations in systemd drop-ins. The installer assumes the default database path. If upgrading from a legacy release, merge your custom settings into the current config format first.
+### Running manually
 
-## Manual installation
-
-Skip this section if you used `setup.sh`.
-
-Use Python 3.9 or newer with systemd. The example units assume a root-owned checkout at `/opt/server-monitor`. Run the installation as an administrator. Keep the checkout and virtual environment writable only by administrators because the collector runs as root to restart services.
+For development without installing systemd units, run the following in the project directory. Use a single collector per database.
 
 ```sh
-cd /opt/server-monitor
 python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-getent group server-monitor >/dev/null || groupadd --system server-monitor
-id server-monitor >/dev/null 2>&1 || useradd --system --no-create-home --gid server-monitor --shell /sbin/nologin server-monitor
+.venv/bin/python -m pip install -r requirements.txt -r requirements-web.txt
 test -e .env || install -m 600 .env.example .env
-chmod 600 .env
+.venv/bin/python main.py
 ```
 
-Review [config.py](config.py) **before starting the collector**. By default it attempts to restart inactive or failed `sshd`, `tailscaled`, `fail2ban` and `firewalld` services. Remove services you do not use or set `AUTO_RESTART = False` for monitoring only. Verify the expected TCP ports (22 and 443 by default) and set any TLS hostnames in `SSL_DOMAINS`.
+Run `.venv/bin/python -m web.app` from a second terminal in the same checkout. System-wide collection and service restarts require appropriate permissions.
 
-Set `DISCORD_WEBHOOK` in `.env` for notifications. Leave it empty for local monitoring only. Set `DASHBOARD_URL` to an optional browser URL to link the hostname in Discord. Restart the collector after editing either setting.
+## Dashboard access
 
-```sh
-install -m 644 systemd/server-monitor.service /etc/systemd/system/
-systemctl daemon-reload
-systemctl enable --now server-monitor
-systemctl status server-monitor
-```
-
-### Upgrade an existing installation
-
-Stop the old collector and back up `monitor.db`, `.env` and your configuration first. Reapply your local thresholds, service list, ports and TLS hostnames to the new config. Replace the previous unit if necessary. On first start the collector imports recent disk samples, the previous boot time and active resource incidents. Imported incidents begin at migration time because the old database had no start timestamp. The original tables remain in place.
-
-If reusing an existing database, give the dashboard group read access with `chgrp server-monitor monitor.db && chmod 640 monitor.db`. The supplied collector unit assigns the correct group to new databases. Set `MONITOR_DB` in both systemd units to override the default database location. Keep only one collector running.
-
-### Optional dashboard
-
-```sh
-cd /opt/server-monitor
-.venv/bin/python -m pip install -r requirements-web.txt
-install -m 644 systemd/server-dashboard.service /etc/systemd/system/
-systemctl daemon-reload
-systemctl enable --now server-dashboard
-curl -fsS http://127.0.0.1:8080/api/overview
-```
-
-Open [http://127.0.0.1:8080](http://127.0.0.1:8080) on the server. For development run `python -m web.app` from the project root. The web app waits for the collector if the database is missing. It has no built-in login. Keep it on loopback and restrict access to authorized devices. Its API exposes hostnames, process names and service state.
+The dashboard listens on [127.0.0.1:8080](http://127.0.0.1:8080). It has no built-in login. Keep it on loopback and restrict access to authorized devices. Its API exposes hostnames, process names and service state. The systemd dashboard runs as `server-monitor` and needs read access to the project code, virtual environment and database. The service uses a [read-only bind mount](https://man7.org/linux/man-pages/man5/systemd.exec.5.html) for the project, keeping the webhook, logs and Git metadata inaccessible to it.
 
 ## Private HTTPS address
 
@@ -92,7 +82,7 @@ sudo tailscale serve --bg 8080
 tailscale serve status
 ```
 
-Use the exact URL printed by Serve, typically `https://<machine>.<tailnet>.ts.net`. Copy it to `DASHBOARD_URL` and restart `server-monitor` if you want the Discord link. Anyone who can read that Discord channel will see the address. No public DNS record or public dashboard port is required.
+Use the exact URL printed by Serve, typically `https://<machine>.<tailnet>.ts.net`. No public DNS record or public dashboard port is required.
 
 An SSH tunnel also works. Run `ssh -N -L 8080:127.0.0.1:8080 user@server` on your workstation and open `http://127.0.0.1:8080` there.
 
