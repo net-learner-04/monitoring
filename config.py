@@ -1,59 +1,53 @@
+"""Settings for a single Linux host. Intervals and durations are in seconds."""
 import os
+from dataclasses import dataclass
+from pathlib import Path
 
-# List of Thresholds (WARNING / CRITICAL)
-THRESHOLDS = {
-    "cpu":              {"warning": 85.0, "critical": 95.0},
-    "memory":           {"warning": 80.0, "critical": 90.0},
-    "disk":             {"warning": 75.0, "critical": 90.0},
-    "inode":            {"warning": 80.0, "critical": 90.0},
-    "tx":               {"warning": 30.0, "critical": 60.0},
-    "rx":               {"warning": 50.0, "critical": 100.0},
-    "hdd_read":         {"warning": 60.0, "critical": 100.0},
-    "hdd_write":        {"warning": 40.0, "critical": 80.0},
-    "ssd_read":         {"warning": 200.0, "critical": 400.0},
-    "ssd_write":        {"warning": 150.0, "critical": 300.0},
-    "zombie":           {"warning": 10, "critical": 30},
-    "file_descriptor":  {"warning": 80.0, "critical": 90.0},
-    "swap":             {"warning": 50.0, "critical": 80.0},
-    "temp":             {"warning": 80.0, "critical": 90.0},
-}
-
-# Adjust according to your server environment.
+BASE = Path(__file__).resolve().parent
+DB_FILE = Path(os.getenv("MONITOR_DB", BASE / "monitor.db")).resolve()
 SERVICES = ["sshd", "tailscaled", "fail2ban", "firewalld"]
-
-# Domains to check SSL certificate expiry for
+AUTO_RESTART = True
+RESTART_COOLDOWN = 900
+LISTENING_PORTS = [22, 443]
 SSL_DOMAINS = []
 SSL_EXPIRY_WARNING_DAYS = 14
-
-# Number of top processes to attach when a CPU/memory alert fires
+SECURITY_UPDATE_WARNING_COUNT = 10
 TOP_PROCESS_COUNT = 5
+CONFIRM_SECONDS = 180
+FORECAST_DAYS = 7
+METRIC_DAYS = 7
+INCIDENT_DAYS = 90
+ALERT_DAYS = 30
 
-# Number of consecutive over-threshold checks required before alerting
-DEBOUNCE_COUNT = 3
-
-# Disk usage trend prediction
-DISK_TREND_WINDOW_DAYS = 7
-DISK_TREND_ALERT_DAYS = 7
-
-# Scheduling intervals (seconds)
 INTERVALS = {
-    "resource": 60,
-    "service": 60,
-    "port": 60,
-    "ssl": 86400,       # once a day
-    "security": 86400,
-    "summary": 604800,  # once a week
+    "live": 10, "system": 60, "services": 60, "ports": 60,
+    "history": 60, "forecast": 3600, "maintenance": 3600,
+    "certificates": 86400, "security": 86400,
 }
 
-_BASE = os.path.dirname(os.path.abspath(__file__))
 
-DB_FILE = os.path.join(_BASE, "monitor.db")
+@dataclass(frozen=True)
+class Threshold:
+    label: str
+    warning: float
+    critical: float
+    unit: str = "%"
 
-# Load average threshold, expressed as a multiplier of CPU core count
-LOAD_AVG_THRESHOLDS = {"warning": 1.0, "critical": 2.0}
 
-# Ports expected to be open and listening
-LISTENING_PORTS = [22, 443]
-
-# Debian/Ubuntu (apt-based) security update count that triggers a warning
-SECURITY_UPDATE_WARNING_COUNT = 10
+THRESHOLDS = {
+    "cpu": Threshold("CPU usage", 85, 95),
+    "memory": Threshold("Memory usage", 80, 90),
+    "disk": Threshold("Disk usage", 75, 90),
+    "inode": Threshold("Inode usage", 80, 90),
+    "swap": Threshold("Swap usage", 50, 80),
+    "load": Threshold("Load per core", 1, 2, "x"),
+    "tx": Threshold("Upload", 30, 60, " MB/s"),
+    "rx": Threshold("Download", 50, 100, " MB/s"),
+    "hdd_read": Threshold("HDD read", 60, 100, " MB/s"),
+    "hdd_write": Threshold("HDD write", 40, 80, " MB/s"),
+    "ssd_read": Threshold("SSD read", 200, 400, " MB/s"),
+    "ssd_write": Threshold("SSD write", 150, 300, " MB/s"),
+    "zombie": Threshold("Zombie processes", 10, 30, ""),
+    "file_descriptor": Threshold("File descriptors", 80, 90),
+    "temp": Threshold("Temperature", 80, 90, "°C"),
+}
