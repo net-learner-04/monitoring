@@ -2,7 +2,41 @@
 
 A lightweight Linux collector with optional Discord notifications and a private, read-only web dashboard. The collector and dashboard run independently. The browser uses a local copy of [uPlot 1.6.32](https://github.com/leeoniya/uPlot) under the [MIT license](web/static/vendor/LICENSE).
 
-## Install on Linux
+## Quick install
+
+Use a trusted checkout on Linux with systemd, Bash and Python 3.9+ with venv and SQLite support. Stop any manually started `python3 main.py` process first. Review [config.py](config.py) before installation. The collector runs as root and can automatically restart inactive or failed `sshd`, `tailscaled`, `fail2ban` and `firewalld` services. Set `AUTO_RESTART = False` for monitoring only.
+
+```sh
+git clone https://github.com/net-learner-04/server-monitoring.git
+cd server-monitoring
+sudo ./setup.sh
+```
+
+The installer copies the application into `/opt/server-monitor`, installs Python dependencies in a virtual environment, creates the service account and enables both systemd units at boot. It starts the services and checks for a new sample and a working dashboard API. The dashboard runs as the unprivileged `server-monitor` user on [127.0.0.1:8080](http://127.0.0.1:8080).
+
+| Command | Behavior |
+| --- | --- |
+| `sudo ./setup.sh --collector-only` | Skip the web dependencies and dashboard unit. Leave an existing dashboard installed. |
+| `sudo ./setup.sh --discord` | Prompt for the webhook URL without echoing it. Press Enter to keep the current setting. |
+| `sudo ./setup.sh --tailscale` | Enable private HTTPS on a signed-in Tailscale host. Existing Serve routes are left alone. |
+| `sudo ./setup.sh --discord --tailscale` | Set up both integrations during installation. |
+
+### Configuration and updates
+
+On first installation the script copies `config.py` and any local `.env` from your checkout and imports an existing `monitor.db` using SQLite backup. Existing files in `/opt/server-monitor` take precedence. Discord is optional. Only the collector reads `/opt/server-monitor/.env`, which is restricted to root.
+
+Edit `/opt/server-monitor/config.py` to change service names, thresholds, ports or TLS hosts. Edit `/opt/server-monitor/.env` for `DISCORD_WEBHOOK` and the optional `DASHBOARD_URL` link in Discord. Restart the collector after changes.
+
+```sh
+sudo systemctl restart server-monitor
+sudo systemctl status server-monitor server-dashboard
+```
+
+To update, back up your installed configuration and database. Run `git pull --ff-only` in the checkout and rerun the installer with the same dashboard choice. It refreshes application files and the supplied systemd units. Keep unit customizations in systemd drop-ins. The installer assumes the default database path. If upgrading from a legacy release, merge your custom settings into the current config format first.
+
+## Manual installation
+
+Skip this section if you used `setup.sh`.
 
 Use Python 3.9 or newer with systemd. The example units assume a root-owned checkout at `/opt/server-monitor`. Run the installation as an administrator. Keep the checkout and virtual environment writable only by administrators because the collector runs as root to restart services.
 
@@ -33,7 +67,7 @@ Stop the old collector and back up `monitor.db`, `.env` and your configuration f
 
 If reusing an existing database, give the dashboard group read access with `chgrp server-monitor monitor.db && chmod 640 monitor.db`. The supplied collector unit assigns the correct group to new databases. Set `MONITOR_DB` in both systemd units to override the default database location. Keep only one collector running.
 
-## Optional dashboard
+### Optional dashboard
 
 ```sh
 cd /opt/server-monitor
@@ -46,7 +80,7 @@ curl -fsS http://127.0.0.1:8080/api/overview
 
 Open [http://127.0.0.1:8080](http://127.0.0.1:8080) on the server. For development run `python -m web.app` from the project root. The web app waits for the collector if the database is missing. It has no built-in login. Keep it on loopback and restrict access to authorized devices. Its API exposes hostnames, process names and service state.
 
-### Private HTTPS address
+## Private HTTPS address
 
 On the Linux host, check existing routes and permissions before configuring [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve). The host must be signed in and HTTPS certificates must be enabled for the tailnet. Limit access in the tailnet policy. If port 443 is already in use, choose another available Serve port such as `--https=8443`.
 
