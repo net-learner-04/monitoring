@@ -1,0 +1,16 @@
+[Unit]
+Description=Server Monitor collector
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/server-monitor
+ExecStart=/opt/server-monitor/.venv/bin/python -u main.py
+Group=server-monitor
+UMask=0027
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target
