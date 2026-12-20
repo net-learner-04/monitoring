@@ -7,7 +7,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 
 import alert
 import config
@@ -146,7 +146,9 @@ def run(stop):
 if __name__ == "__main__":
     if not sys.platform.startswith("linux"):
         raise SystemExit("The collector requires Linux. Run python -m web.app for the dashboard.")
-    load_dotenv(config.BASE / ".env")
+    webhook = dotenv_values(config.BASE / ".env", interpolate=False).get("DISCORD_WEBHOOK")
+    if webhook:
+        os.environ.setdefault("DISCORD_WEBHOOK", webhook)
     logger.configure()
     if not os.getenv("DISCORD_WEBHOOK"):
         logging.info("Discord delivery disabled")
