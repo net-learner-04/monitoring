@@ -1,10 +1,9 @@
 """Settings for a single Linux host. Intervals and durations are in seconds."""
-import os
 from dataclasses import dataclass
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
-DB_FILE = Path(os.getenv("MONITOR_DB", BASE / "monitor.db")).resolve()
+DB_FILE = BASE / "monitor.db"
 SERVICES = ["sshd", "tailscaled", "fail2ban", "firewalld"]
 AUTO_RESTART = True
 RESTART_COOLDOWN = 900
