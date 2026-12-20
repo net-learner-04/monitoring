@@ -3,17 +3,18 @@ Description=Server Monitor read-only dashboard
 After=server-monitor.service
 
 [Service]
-WorkingDirectory=/opt/server-monitor
+WorkingDirectory=@PROJECT_DIR@
 User=server-monitor
 Group=server-monitor
-ExecStart=/opt/server-monitor/.venv/bin/gunicorn --bind 127.0.0.1:8080 --workers 1 --threads 2 web.app:app
+ExecStart="@PROJECT_DIR@/.venv/bin/python" -m gunicorn --bind 127.0.0.1:8080 --workers 1 --threads 2 web.app:app
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectHome=true
+ProtectHome=tmpfs
+BindReadOnlyPaths="@PROJECT_DIR@"
 ProtectSystem=strict
-InaccessiblePaths=-/opt/server-monitor/.env -/opt/server-monitor/log
+InaccessiblePaths="-@PROJECT_DIR@/.env" "-@PROJECT_DIR@/log" "-@PROJECT_DIR@/.git"
 
 [Install]
 WantedBy=multi-user.target
