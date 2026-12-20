@@ -19,12 +19,11 @@ for option in "$@"; do
             cat <<'HELP'
 Usage: sudo ./setup.sh [--collector-only] [--discord] [--tailscale]
 
-Install or update Server Monitor in /opt/server-monitor.
-Interactive setup asks for a Discord webhook and dashboard URL by default.
-Press Enter to keep a setting or leave it empty. Without a terminal, setup uses existing files.
+Run Server Monitor from the directory containing this script.
+Setup asks for a Discord webhook. Press Enter to keep it or leave it empty.
 
   --collector-only  Skip dashboard installation. Leave an existing dashboard alone.
-  --discord         Prompt only for the Discord webhook and keep the dashboard URL.
+  --discord         Require an interactive terminal for the webhook prompt.
   --tailscale       Enable private HTTPS on an unconfigured Tailscale Serve host.
 HELP
             exit 0 ;;
@@ -35,14 +34,17 @@ done
 (( dashboard || !serve )) || die "--tailscale requires the dashboard."
 [[ $(uname -s) == Linux && -d /run/systemd/system ]] || die "Linux with systemd is required."
 (( EUID == 0 )) || die "Run sudo ./setup.sh from a trusted checkout."
-source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-app=/opt/server-monitor
+app=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 units=/etc/systemd/system
 account=server-monitor
 python=$app/.venv/bin/python
-cd "$source_dir"
+cd "$app"
+# Paths are rendered into systemd directives. Spaces and Unicode are supported.
+case "$app" in
+    *[[:cntrl:]]*|*'"'*|*'\'*|*':'*|*'$'*) die "Unsupported characters in project path: $app" ;;
+esac
 
-for cmd in python3 systemctl install getent groupadd useradd; do
+for cmd in python3 systemctl stat getent groupadd useradd; do
     command -v "$cmd" >/dev/null || die "Missing command: $cmd"
 done
 python3 -I -c 'import sys, venv, sqlite3; sys.exit(sys.version_info < (3, 9))' ||
@@ -55,18 +57,19 @@ if (( serve )); then
     tailscale status >/dev/null || die "Connect this host to Tailscale first."
 fi
 
-# Never run a pre-existing, user-writable virtual environment as root.
-[[ ! -L $app ]] || die "$app must be a real directory."
-if [[ -d $app ]]; then
-    unsafe=$(find "$app" -xdev \( ! -user root -o \( ! -type l -perm /022 \) \) -print -quit)
-    [[ -z $unsafe ]] || die "Review ownership and write permissions of $unsafe before installing."
-fi
-for path in .venv .env monitor.db monitor.db.import config.py log checks web web/static web/static/vendor web/templates; do
-    [[ ! -L $app/$path ]] || die "Unexpected symbolic link: $app/$path"
+# The collector retains its service restart privileges. Use a trusted checkout.
+owner=$(stat -c %u .)
+[[ $owner == 0 || $owner == "${SUDO_UID:-0}" ]] ||
+    die "Run setup as the project owner with sudo, or use a root-owned checkout."
+for path in .venv .env monitor.db config.py log checks web systemd; do
+    [[ ! -L $path ]] || die "Unexpected symbolic link: $app/$path"
 done
+previous=$(systemctl show -p WorkingDirectory --value server-monitor.service 2>/dev/null || true)
+if [[ $previous != /* || $previous == "$app" || ! -f $previous/main.py ]]; then
+    previous=""
+fi
 
-printf 'Preparing the Python environment in %s\n' "$app"
-install -d -m 0755 "$app"
+printf 'Installing in %s\n' "$app"
 [[ -x $python ]] || python3 -I -m venv "$app/.venv" ||
     die "Cannot create the environment. Check that the Python venv package is installed."
 requirements=(-r requirements.txt)
@@ -80,27 +83,7 @@ if ! id -u "$account" >/dev/null 2>&1; then
     useradd --system --no-create-home --gid "$account" --shell /sbin/nologin "$account"
 fi
 
-copy_app_file() {
-    local file=$1
-    if [[ $source_dir != "$app" ]]; then
-        install -D -m 0644 "$file" "$app/$file"
-    fi
-}
-
-for file in main.py db.py incident.py alert.py logger.py checks/{__init__,network,resource,service,system}.py; do
-    copy_app_file "$file"
-done
-if (( dashboard )); then
-    for file in web/{__init__,app}.py web/templates/*.html web/static/*.js web/static/*.css web/static/vendor/LICENSE web/static/vendor/uPlot.*; do
-        copy_app_file "$file"
-    done
-fi
-
-# Installed settings take precedence over files in a new checkout.
-if [[ ! -f $app/config.py ]]; then
-    copy_app_file config.py
-fi
-# Keep stdin available for the prompts. Never pass a webhook in command arguments.
+# Only the webhook is stored in .env. No secrets are passed on the command line.
 "$python" -I -c '
 import getpass
 import os
@@ -109,86 +92,82 @@ import sys
 import tempfile
 import warnings
 from pathlib import Path
-from urllib.parse import urlsplit
+from dotenv import dotenv_values
 
-from dotenv import set_key
-
-
-def prompt(label, secret=False):
-    while True:
-        message = f"{label} (Enter to keep or skip): "
-        value = (getpass.getpass(message) if secret else input(message)).strip()
-        if not value:
-            return ""
-        try:
-            url = urlsplit(value)
-            valid = (url.scheme in ("http", "https") and url.hostname
-                     and url.username is None and (url.port is None or url.port > 0)
-                     and not any(c.isspace() for c in value))
-        except ValueError:
-            valid = False
-        if valid and (not secret or re.fullmatch(
-                r"https://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d+/[\w.-]+",
-                value)):
-            return value
-        print(f"Invalid {label}. Try again.")
-
-
-target = Path(sys.argv[1])
-source = target if target.exists() else Path(".env")
-if not source.is_file():
-    source = Path(".env.example")
-
-updates = {}
+target = Path.cwd() / ".env"
+source = target
+if not target.exists() and sys.argv[1]:
+    source = Path(sys.argv[1]) / ".env"
+url = dotenv_values(source, interpolate=False).get("DISCORD_WEBHOOK") or ""
 if sys.stdin.isatty():
     warnings.simplefilter("error", getpass.GetPassWarning)
     try:
-        updates["DISCORD_WEBHOOK"] = prompt("Discord webhook URL", secret=True)
-        if sys.argv[2] != "1":
-            updates["DASHBOARD_URL"] = prompt("Dashboard URL")
+        while True:
+            value = getpass.getpass("Discord webhook URL (Enter to keep or skip): ").strip()
+            if not value:
+                break
+            if re.fullmatch(r"https://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d+/[\w.-]+", value):
+                url = value
+                break
+            print("Invalid Discord webhook URL. Try again.")
     except (KeyboardInterrupt, EOFError, getpass.GetPassWarning):
         sys.exit("Input cancelled. No settings were changed.")
 
-# Publish only the finished file, keeping unrelated settings and comments.
-if not target.exists() or any(updates.values()):
-    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
-        draft = Path(folder) / ".env"
-        draft.write_bytes(source.read_bytes())
-        for key, value in updates.items():
-            if value:
-                set_key(str(draft), key, value)
-        draft.chmod(0o600)
-        os.replace(draft, target)
-else:
-    target.chmod(0o600)
-print(f"Settings saved to {target} (mode 600).")
-' "$app/.env" "$discord"
+if any(c in url for c in "\r\n"):
+    sys.exit("The stored webhook must be a single line.")
+with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+    draft = Path(folder) / ".env"
+    draft.write_text(f"DISCORD_WEBHOOK={url}\n", encoding="utf-8")
+    draft.chmod(0o600)
+    os.replace(draft, target)
+print(f"Webhook settings saved to {target} (mode 600).")
+' "$previous"
 
-if [[ -f monitor.db && ! -e $app/monitor.db ]]; then
-    printf 'Importing the existing database from the checkout.\n'
-    "$python" -I - "$app/monitor.db" <<'PY'
+# An existing project database always wins. Leave the previous installation intact.
+if [[ -n $previous && -f $previous/monitor.db && ! -e monitor.db ]]; then
+    printf 'Importing a database snapshot from %s\n' "$previous"
+    "$python" -I - "$previous" <<'PY'
 import os
 import sqlite3
 import sys
+import tempfile
 from contextlib import closing
+from pathlib import Path
 
-os.umask(0o077)
-with closing(sqlite3.connect("file:monitor.db?mode=ro", uri=True)) as old:
-    with closing(sqlite3.connect(sys.argv[1] + ".import")) as new:
-        old.backup(new)
-os.replace(sys.argv[1] + ".import", sys.argv[1])
+source = Path(sys.argv[1]) / "monitor.db"
+with tempfile.TemporaryDirectory(dir=".") as folder:
+    snapshot = Path(folder) / "monitor.db"
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as old:
+        with closing(sqlite3.connect(snapshot)) as new:
+            old.backup(new)
+    os.replace(snapshot, "monitor.db")
 PY
 fi
-if [[ -f $app/monitor.db ]]; then
-    chgrp "$account" "$app/monitor.db"
-    chmod 0640 "$app/monitor.db"
+if [[ -f monitor.db ]]; then
+    chgrp "$account" monitor.db
+    chmod 0640 monitor.db
 fi
 
 services=(server-monitor)
 if (( dashboard )); then services+=(server-dashboard); fi
-for name in "${services[@]}"; do
-    install -m 0644 "systemd/$name.service" "$units/$name.service"
-done
+# Keep templates portable. Only generated units go into the systemd directory.
+python3 -I - "$units" "${services[@]}" <<'PY'
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+project = str(Path.cwd()).replace("%", "%%")
+units = Path(sys.argv[1])
+with tempfile.TemporaryDirectory(dir=units) as work:
+    for service in sys.argv[2:]:
+        filename = service + ".service"
+        template = (Path("systemd") / filename).read_text(encoding="utf-8")
+        rendered = Path(work) / filename
+        rendered.write_text(template.replace("@PROJECT_DIR@", project), encoding="utf-8")
+        rendered.chmod(0o644)
+        os.replace(rendered, units / filename)
+PY
 systemctl daemon-reload
 systemctl enable "${services[@]}"
 started=$(date +%s)
