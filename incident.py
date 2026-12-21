@@ -48,36 +48,34 @@ def event(conn, now, key, name, severity, detail):
     enqueue(conn, now, key, name, severity, detail)
 
 
-def update(conn, reading, now, delay=0):
+def update(conn, reading, now, pending=None):
     key = reading.key
-    pending = db.get(conn, "pending", {})
     active = conn.execute("SELECT * FROM incidents WHERE key=? AND resolved_at IS NULL",
                           (key,)).fetchone()
     if reading.severity == "normal":
-        if pending.pop(key, None):
-            db.put(conn, "pending", pending)
+        if pending is not None:
+            pending.pop(key, None)
         if active:
             resolve(conn, active, reading, now)
         return
 
     start = now
     initial = peak = reading.value
-    if not active and delay:
+    if not active and pending is not None:
         sample = pending.setdefault(key, dict(start=now, initial=initial, peak=peak))
         sample["peak"] = max(sample["peak"], reading.value)
-        if now - sample["start"] < delay:
-            db.put(conn, "pending", pending)
+        if now - sample["start"] < config.CONFIRM_SECONDS:
             return
         start, initial, peak = sample["start"], sample["initial"], sample["peak"]
         del pending[key]
-        db.put(conn, "pending", pending)
 
     if active:
         if active["peak_value"] is not None and peak is not None:
             peak = max(active["peak_value"], peak)
-        conn.execute("""UPDATE incidents SET severity=?,peak_value=?,threshold=?,detail=?
-                        WHERE id=?""", (reading.severity, peak, reading.threshold,
-                                         reading.detail, active["id"]))
+        fields = (reading.severity, peak, reading.threshold, reading.detail)
+        if fields != (active["severity"], active["peak_value"], active["threshold"], active["detail"]):
+            conn.execute("""UPDATE incidents SET severity=?,peak_value=?,threshold=?,detail=?
+                            WHERE id=?""", (*fields, active["id"]))
         if reading.severity == active["severity"]:
             return
     else:
@@ -104,13 +102,17 @@ def resolve(conn, active, reading, now):
 
 
 def resources(conn, values, now):
+    """Share one pending state across each batch of resource measurements."""
+    pending = db.get(conn, "pending", {})
+    before = {key: sample.copy() for key, sample in pending.items()}
     for key in config.THRESHOLDS:
         if key not in values:
             continue
-        if values[key] is not None:
-            update(conn, evaluate(key, values[key]), now, config.CONFIRM_SECONDS)
-        else:
+        value = values[key]
+        if value is None:
             # Missing samples cannot prove either an outage or a recovery.
-            pending = db.get(conn, "pending", {})
-            if pending.pop(key, None):
-                db.put(conn, "pending", pending)
+            pending.pop(key, None)
+            continue
+        update(conn, evaluate(key, value), now, pending)
+    if pending != before:
+        db.put(conn, "pending", pending)
