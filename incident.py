@@ -34,12 +34,12 @@ def display(value, unit):
     return f"{value:g}{unit}" if value is not None else ""
 
 
-def enqueue(conn, now, key, name, severity, text):
+def enqueue(conn, now, key, name, severity, text, **fields):
     if severity == "warning" and now < db.get(conn, "overrides", {}).get("mute_until", 0):
         return
     if severity == "recovery" and not db.get(conn, "overrides", {}).get("recovery", config.RECOVERY):
         return
-    event = dict(key=key, name=name, severity=severity, text=text, time=now)
+    event = dict(key=key, name=name, severity=severity, text=text, time=now, **fields)
     conn.execute("INSERT INTO outbox(payload,created_at) VALUES (?,?)", (json.dumps(event), now))
 
 
@@ -116,7 +116,9 @@ def update(conn, reading, now, pending=None, recheck=False):
                               f"Limit {display(reading.threshold, reading.unit)}")
     if elapsed:
         text += f" · {elapsed // 60}m {elapsed % 60}s"
-    enqueue(conn, now, key, reading.name, reading.severity, text)
+    enqueue(conn, now, key, reading.name, reading.severity, text,
+            current=display(reading.value, reading.unit), limit=display(reading.threshold, reading.unit),
+            detail=reading.detail, elapsed=max(0, elapsed))
 
 
 def resolve(conn, active, reading, now):
@@ -129,7 +131,9 @@ def resolve(conn, active, reading, now):
     current = reading.detail or display(reading.value, reading.unit) or "Normal"
     if active["peak_value"] is not None:
         current = "Now " + current + " · Peak " + display(active["peak_value"], active["unit"])
-    enqueue(conn, now, reading.key, reading.name, "recovery", f"{current} · {duration}")
+    enqueue(conn, now, reading.key, reading.name, "recovery", f"{current} · {duration}",
+            current=display(reading.value, reading.unit), peak=display(active["peak_value"], active["unit"]),
+            detail=reading.detail, elapsed=elapsed)
 
 
 def resources(conn, values, now):
