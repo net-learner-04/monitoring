@@ -1,15 +1,12 @@
-"""Run the Linux collector independently of the optional dashboard."""
+"""Run collection, queued alerts and private Telegram commands in one service."""
 import logging
-import os
 import signal
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from dotenv import dotenv_values
-
-import alert
+from bot.client import Client
 import config
 import db
 import incident
@@ -64,6 +61,11 @@ def process_check(conn, name, data, now):
         days = data["days"]
         soon = days is not None and days <= config.FORECAST_DAYS
         detail = f"Full in {days:.1f} days" if soon else "Capacity stable"
+        disk = db.get(conn, "system", {})
+        if soon and disk.get("disk_total") and disk.get("disk_free") is not None:
+            growth = disk["disk_total"] * data["growth"] / 100
+            detail += (f"\nFree {disk['disk_free'] / 2**30:.1f} GiB"
+                       f" · Growth {growth / 2**30:.1f} GiB/day")
         incident.update(conn, Reading("forecast", "Disk forecast", "warning" if soon else "normal",
                                       detail=detail), now)
 
@@ -88,7 +90,7 @@ def maintenance(name, now):
             process_check(conn, name, data, now)
 
 
-def run(stop):
+def run(stop, bot):
     db.init_db()
     now = int(time.time())
     with db.connect() as conn:
@@ -104,8 +106,8 @@ def run(stop):
     due["live"] = start + 1
     due["history"] = due["forecast"] = start + 2
     due["maintenance"] = start + config.INTERVALS["maintenance"]
-    if os.getenv("DISCORD_WEBHOOK"):
-        due["delivery"] = 0
+    due["delivery"] = 0
+    threading.Thread(target=bot.poll, args=(stop,), name="telegram", daemon=True).start()
     pending = {}
     backoff = 5
     logging.info("Collector started")
@@ -132,7 +134,7 @@ def run(stop):
                 due[name] = tick + config.INTERVALS.get(name, 2)
                 try:
                     if name == "delivery":
-                        pending[name] = pool.submit(alert.deliver)
+                        pending[name] = pool.submit(bot.deliver)
                     elif name in ("system", "live"):
                         # psutil tracks CPU deltas per calling thread.
                         save(name, tasks[name](), now)
@@ -148,14 +150,13 @@ def run(stop):
 
 if __name__ == "__main__":
     if not sys.platform.startswith("linux"):
-        raise SystemExit("The collector requires Linux. Run python -m web.app for the dashboard.")
-    webhook = dotenv_values(config.BASE / ".env", interpolate=False).get("DISCORD_WEBHOOK")
-    if webhook:
-        os.environ.setdefault("DISCORD_WEBHOOK", webhook)
+        raise SystemExit("The collector requires Linux.")
     logger.configure()
-    if not os.getenv("DISCORD_WEBHOOK"):
-        logging.info("Discord delivery disabled")
+    try:
+        client = Client.load()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
     shutdown = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: shutdown.set())
-    run(shutdown)
+    run(shutdown, client)
