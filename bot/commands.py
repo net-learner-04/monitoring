@@ -18,6 +18,20 @@ VIEWS = {"status", "cpu", "memory", "disk", "network", "services", "processes", 
          "uptime", "more", "checks", "ramtop"}
 
 
+def change_lines(description):
+    """Render both current and legacy history without changing saved descriptions."""
+    description = description.replace("\U0001f7e1 ", "Warning  ").replace("\U0001f534 ", "Critical  ")
+    lines = []
+    for line in description.splitlines():
+        if line.startswith(("Warning  ", "Critical  ")):
+            lines.append(tuple(line.split("  ", 1)))
+        elif " · " in line:
+            lines.append(tuple(line.split(" · ", 1)))
+        else:
+            lines.append(line)
+    return lines
+
+
 def handle(conn, admin, now, text, callback=False):
     # Serialize confirmation checks with writes from the collector.
     conn.execute("BEGIN IMMEDIATE")
@@ -27,7 +41,7 @@ def handle(conn, admin, now, text, callback=False):
         action = "status" if command == "start" else command if command in COMMANDS else "help"
     if action.startswith("apply:"):
         version, description = settings.apply(conn, now, admin, action[6:])
-        return View("Settings saved", description + "\n\nEffective from the next check.",
+        return View("Settings Saved", [*change_lines(description), "", "Effective from the next check."],
                     ((("Undo", f"undo:{version}"), SETTINGS, STATUS),))
     if action:
         db.put(conn, "editing", None)
@@ -42,7 +56,7 @@ def handle(conn, admin, now, text, callback=False):
             if cmd in ("processes", "thresholds", "help"):
                 lines.append("")
             lines.append(f"/{cmd} · {description}")
-        return View("Monitoring", lines, ((STATUS,),))
+        return View("Monitoring Commands", lines, ((STATUS,),))
     if action == "cancel":
         return View("Cancelled", "No changes applied.", ((THRESHOLDS, STATUS),))
 
@@ -60,21 +74,23 @@ def handle(conn, admin, now, text, callback=False):
         return View("Settings", body,
                     ((THRESHOLDS, ("History", "history")),
                      (("Toggle recovery", "recovery"), ("Unmute", "unmute") if muted else ("Mute", "mute")),
-                     (STATUS,)), host=True)
+                     (STATUS,)))
     if action == "thresholds" or action in {f"limits:{i}" for i in range(len(messages.PAGES))}:
         return messages.thresholds(current, 0 if action == "thresholds" else int(action[7:]))
     if action == "history":
         rows = conn.execute("SELECT * FROM changes ORDER BY id DESC LIMIT 8").fetchall()
-        body = "\n\n".join(f"{clock(r['changed_at'], True)}\n{r['description']}" for r in rows)
-        # Older database entries used colored dots for warning and critical limits.
-        body = body.replace("\U0001f7e1 ", "Warning ").replace("\U0001f534 ", "Critical ")
+        body = []
+        for row in rows:
+            if body:
+                body.append("")
+            body.extend([clock(row["changed_at"], True), *change_lines(row["description"])])
         buttons = [SETTINGS, STATUS]
         if rows:
             buttons.insert(0, ("Undo last", f"undo:{rows[0]['id']}"))
-        return View("Recent changes", body or "No changes.", (buttons,))
+        return View("Recent Changes", body or "No changes.", (buttons,))
     if action == "mute":
         buttons = [(f"{n} min" if n < 60 else f"{n//60} h", f"mute:{n}") for n in settings.MUTES]
-        return View("Mute warnings", "Critical alerts stay on.", (buttons[:3], buttons[3:]+[("Cancel", "cancel")]))
+        return View("Mute Warnings", "Critical alerts stay on.", (buttons[:3], buttons[3:]+[("Cancel", "cancel")]))
     if action == "unmute" or action in {f"mute:{n}" for n in settings.MUTES}:
         target = 0 if action == "unmute" else now + int(action[5:]) * 60
         after["mute_until"] = target
@@ -107,9 +123,9 @@ def handle(conn, admin, now, text, callback=False):
         key = action[5:]
         rule = settings.limits(key, current)
         db.put(conn, "editing", dict(key=key, admin=admin, expires=now + settings.LIFETIME))
-        return View(rule.label, f"Warn above {rule.warning:g}{rule.unit}\nCritical above {rule.critical:g}{rule.unit}"
-                    "\n\nSend two numbers, lower first.\nExample  "
-                    f"{rule.warning:g} {rule.critical:g}", ((("Cancel", "cancel"),),))
+        body = [*messages.boundaries(rule), "", "Send two numbers, lower first.",
+                ("Example", f"{rule.warning:g} {rule.critical:g}")]
+        return View(f"{rule.label} Thresholds", body, ((("Cancel", "cancel"),),))
     elif not action and not callback:
         edit = db.get(conn, "editing")
         if not edit or edit["admin"] != admin or now >= edit["expires"]:
@@ -128,5 +144,5 @@ def handle(conn, admin, now, text, callback=False):
     if after == current:
         return View("Settings", "No changes needed.", ((SETTINGS, STATUS),))
     nonce = settings.stage(conn, now, admin, description, after)
-    return View("Confirm changes", description + "\n\nApply within 3 minutes?",
+    return View("Confirm Changes", [*change_lines(description), "", "Apply within 3 minutes?"],
                 ((("Apply", "apply:"+nonce), ("Cancel", "cancel")),))
