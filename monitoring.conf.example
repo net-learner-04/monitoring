@@ -1,0 +1,49 @@
+# Leave hostname blank to use the system hostname.
+[general]
+hostname =
+timezone = Asia/Seoul
+
+# Intervals and durations are in seconds.
+[intervals]
+live = 10
+system = 60
+services = 60
+ports = 60
+history = 60
+forecast = 3600
+maintenance = 3600
+certificates = 86400
+security = 86400
+
+# Lower and upper limits. Readings must exceed each limit.
+[thresholds]
+cpu = 85, 95
+memory = 80, 90
+disk = 75, 90
+swap = 50, 80
+inode = 80, 90
+temperature = 80, 90
+load = 1, 2
+tx = 30, 60
+rx = 50, 100
+hdd_read = 60, 100
+hdd_write = 40, 80
+ssd_read = 200, 400
+ssd_write = 150, 300
+zombie = 10, 30
+file_descriptor = 80, 90
+
+[alerts]
+confirm_seconds = 180
+reminder_seconds = 3600
+recovery = true
+forecast_days = 7
+certificate_days = 14
+security_updates = 10
+
+[services]
+watch = sshd, tailscaled, fail2ban, firewalld
+auto_restart = true
+restart_cooldown = 900
+ports = 22, 443
+ssl_domains =
