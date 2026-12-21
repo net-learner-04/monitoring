@@ -1,4 +1,4 @@
-"""One writer and short, read-only dashboard transactions."""
+"""Short SQLite transactions for collection, delivery and bot settings."""
 import json
 import sqlite3
 import time
@@ -45,6 +45,11 @@ def init_db():
             CREATE UNIQUE INDEX IF NOT EXISTS one_open_incident
                 ON incidents(key) WHERE resolved_at IS NULL;
             CREATE INDEX IF NOT EXISTS incident_date ON incidents(started_at);
+            CREATE TABLE IF NOT EXISTS changes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, changed_at INTEGER NOT NULL,
+                admin INTEGER NOT NULL, description TEXT NOT NULL,
+                previous TEXT NOT NULL, current TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS outbox (
                 id INTEGER PRIMARY KEY, payload TEXT NOT NULL, created_at INTEGER NOT NULL
             );
