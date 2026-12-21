@@ -175,9 +175,11 @@ async function refresh() {
   };
   try {
     const needHistory = section === "overview" && Date.now() >= nextHistory;
-    const path = section === "incidents" ? `incidents?status=${filter}&page=${page}` : section;
-    const [data, details] = await Promise.all([get("overview"), section !== "overview" ? get(path) :
-      needHistory ? get("metrics?range=" + range) : null]);
+    let request;
+    if (needHistory) request = get("metrics?range=" + range);
+    if (section === "system") request = get("system");
+    if (section === "incidents") request = get(`incidents?status=${filter}&page=${page}`);
+    const [data, details] = await Promise.all([get("overview"), request]);
     if (signal.aborted) return;
     const s = data.system;
     $("status").textContent = cap(data.status);
@@ -196,7 +198,7 @@ async function refresh() {
       }
       showOverview(data);
       if (needHistory || !chart) drawChart();
-    } else if (section === "services") showServices(details);
+    } else if (section === "services") showServices(data);
     else if (section === "system") showSystem(details, data.now);
     else showIncidents(details, data.now);
     previous = section;
