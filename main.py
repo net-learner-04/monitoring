@@ -81,10 +81,11 @@ def maintenance(name, now):
             db.record_metrics(conn, now)
         elif name == "maintenance":
             db.prune(conn, now)
-        else:
+        elif name == "forecast":
             data = system.forecast(conn, now)
-            db.put(conn, "forecast", data)
-            process_check(conn, "forecast", data, now)
+            db.put(conn, name, data)
+            db.put(conn, "forecast_at", now)
+            process_check(conn, name, data, now)
 
 
 def run(stop):
@@ -99,9 +100,12 @@ def run(stop):
              "services": service.services, "certificates": network.certificates,
              "security": system.security}
     due = {name: 0 for name in config.INTERVALS}
-    due["live"] = time.monotonic() + 1
-    due["history"] = due["forecast"] = time.monotonic() + 2
-    due["delivery"] = 0
+    start = time.monotonic()
+    due["live"] = start + 1
+    due["history"] = due["forecast"] = start + 2
+    due["maintenance"] = start + config.INTERVALS["maintenance"]
+    if os.getenv("DISCORD_WEBHOOK"):
+        due["delivery"] = 0
     pending = {}
     backoff = 5
     logging.info("Collector started")
@@ -128,8 +132,7 @@ def run(stop):
                 due[name] = tick + config.INTERVALS.get(name, 2)
                 try:
                     if name == "delivery":
-                        if os.getenv("DISCORD_WEBHOOK"):
-                            pending[name] = pool.submit(alert.deliver)
+                        pending[name] = pool.submit(alert.deliver)
                     elif name in ("system", "live"):
                         # psutil tracks CPU deltas per calling thread.
                         save(name, tasks[name](), now)
