@@ -19,8 +19,8 @@ def main():
     sys.path.insert(0, str(root))
 
     module = sys.argv.pop(1)
-    if module not in ("main", "gunicorn"):
-        raise SystemExit("Expected main or gunicorn")
+    if module != "main":
+        raise SystemExit("Expected main")
     runpy.run_module(module, run_name="__main__", alter_sys=True)
 
 
