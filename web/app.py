@@ -1,6 +1,8 @@
 """Read-only API. This process never imports the collector or reads its .env."""
+import json
 import sqlite3
 import time
+from functools import wraps
 
 from flask import Flask, g, jsonify, render_template, request
 
@@ -11,19 +13,18 @@ app = Flask(__name__)
 RANGES = {"1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800}
 
 
-@app.before_request
-def open_snapshot():
-    if request.path.startswith("/api/"):
-        context = db.connect(readonly=True)
-        g.conn = context.__enter__()
-        g.context = context
-        g.conn.execute("BEGIN")
-
-
-@app.teardown_request
-def close_snapshot(error):
-    if "context" in g:
-        g.context.__exit__(None, None, None)
+def api(path):
+    """Give each API response one consistent, read-only SQLite snapshot."""
+    def register(view):
+        @app.get("/api/" + path)
+        @wraps(view)
+        def handler():
+            with db.connect(readonly=True) as conn:
+                conn.execute("BEGIN")
+                g.conn = conn
+                return view()
+        return handler
+    return register
 
 
 @app.errorhandler(sqlite3.Error)
@@ -48,10 +49,11 @@ def index():
 
 
 def snapshot(*names):
-    result = {}
-    for name in names:
-        result[name] = db.get(g.conn, name)
-        result[name + "_at"] = db.get(g.conn, name + "_at")
+    keys = [key for name in names for key in (name, name + "_at")]
+    fields = ", ".join("?" for _ in keys)
+    rows = g.conn.execute(f"SELECT key, value FROM state WHERE key IN ({fields})", keys)
+    result = dict.fromkeys(keys)
+    result.update((key, json.loads(value)) for key, value in rows)
     return result
 
 
@@ -64,16 +66,18 @@ def recent(limit, status="all", offset=0):
     return [dict(row, status="active" if row["resolved_at"] is None else "resolved") for row in rows]
 
 
-@app.get("/api/overview")
+@api("overview")
 def overview():
     data = snapshot("live", "system", "services", "ports")
     now = int(time.time())
-    active = g.conn.execute("SELECT severity FROM incidents WHERE resolved_at IS NULL").fetchall()
+    active, critical = g.conn.execute("""
+        SELECT COUNT(*), MAX(severity = 'critical') FROM incidents WHERE resolved_at IS NULL
+    """).fetchone()
     stale = [name for name in ("live", "system", "services", "ports")
              if now - (data[name + "_at"] or 0) > 3 * config.INTERVALS[name]]
     status = "healthy"
     if active:
-        status = "critical" if any(r[0] == "critical" for r in active) else "warning"
+        status = "critical" if critical else "warning"
     if stale:
         status = "stale"
     if not data["live"] or not data["system"]:
@@ -81,10 +85,10 @@ def overview():
     if data["system"]:
         data["system"].pop("processes", None)
     return jsonify(**data, now=now, status=status, stale=stale, incidents=recent(4),
-                   active_incidents=len(active))
+                   active_incidents=active)
 
 
-@app.get("/api/metrics")
+@api("metrics")
 def metrics():
     seconds = RANGES.get(request.args.get("range", "1h"))
     if not seconds:
@@ -100,12 +104,12 @@ def metrics():
     return jsonify(start=start, end=end, bucket=bucket, samples=[dict(row) for row in rows])
 
 
-@app.get("/api/services")
+@api("services")
 def services():
     return jsonify(snapshot("services", "ports"))
 
 
-@app.get("/api/incidents")
+@api("incidents")
 def incidents():
     status = request.args.get("status", "all")
     page = request.args.get("page", 1, type=int)
@@ -115,7 +119,7 @@ def incidents():
     return jsonify(items=rows[:25], more=len(rows) > 25)
 
 
-@app.get("/api/system")
+@api("system")
 def system():
     return jsonify(snapshot("system", "live", "security", "certificates", "forecast"))
 
