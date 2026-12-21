@@ -82,6 +82,16 @@ test -e .env || install -m 600 .env.example .env
 
 Run `.venv/bin/python -m web.app` from a second terminal in the same checkout. Service checks run without interactive password prompts. Automatic restart requires sufficient privileges.
 
+### Service startup errors
+
+If the journal reports `203/EXEC` for a path ending in `.venv/bin/python`, update the checkout and rerun `sudo ./setup.sh` to regenerate both service definitions. The units now run the resolved base Python executable in isolated mode. The launcher loads dependencies from the project virtual environment. The dashboard sees the same checkout through a private read-only mount at `/run/monitoring-dashboard`. This keeps the project in place without opening the parent home directory.
+
+To see untruncated errors for the current boot, run this command.
+
+```sh
+sudo journalctl -b -u monitoring -u monitoring-dashboard --no-pager -l -n 50
+```
+
 ## Dashboard access
 
 The dashboard listens on [127.0.0.1:8080](http://127.0.0.1:8080). It has no built-in login. Keep it on loopback and restrict access to authorized devices. Its API exposes hostnames, process names and service state. The dashboard account needs read access to the project code, virtual environment and database. The service uses a [read-only bind mount](https://man7.org/linux/man-pages/man5/systemd.exec.5.html) for the project, keeping the webhook, logs and Git metadata inaccessible to it.
