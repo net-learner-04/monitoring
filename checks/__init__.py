@@ -1,1 +1,1 @@
-"""Collectors return measurements without formatting Discord messages."""
+"""Linux resource and service checks."""
