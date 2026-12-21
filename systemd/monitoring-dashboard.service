@@ -1,11 +1,11 @@
 [Unit]
-Description=Server Monitor read-only dashboard
-After=server-monitor.service
+Description=Monitoring read-only dashboard
+After=monitoring.service
 
 [Service]
 WorkingDirectory=@PROJECT_DIR@
-User=server-monitor
-Group=server-monitor
+User=@ACCOUNT@
+Group=@ACCOUNT@
 ExecStart="@PROJECT_DIR@/.venv/bin/python" -m gunicorn --bind 127.0.0.1:8080 --workers 1 --threads 2 web.app:app
 Restart=on-failure
 RestartSec=5
