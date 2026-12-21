@@ -23,11 +23,17 @@ def security():
 
 def forecast(conn, now):
     """Require at least a day of data to avoid extrapolating short spikes."""
-    rows = conn.execute("""SELECT timestamp,disk FROM metrics WHERE disk IS NOT NULL
-                           AND timestamp>=? ORDER BY timestamp""",
-                        (now - config.METRIC_DAYS * 86400,)).fetchall()
-    if not rows or rows[-1][0] - rows[0][0] < 86400 or now - rows[-1][0] > 180:
+    window = (now - config.METRIC_DAYS * 86400, now)
+    query = """SELECT timestamp, disk FROM metrics
+               WHERE disk IS NOT NULL AND timestamp BETWEEN ? AND ?
+               ORDER BY timestamp """
+    first = conn.execute(query + "ASC LIMIT 1", window).fetchone()
+    if not first:
         return None
-    growth = (rows[-1][1] - rows[0][1]) * 86400 / (rows[-1][0] - rows[0][0])
-    days = (100 - rows[-1][1]) / growth if growth > 0 else None
+    last = conn.execute(query + "DESC LIMIT 1", window).fetchone()
+    elapsed = last[0] - first[0]
+    if elapsed < 86400 or now - last[0] > 3 * config.INTERVALS["history"]:
+        return None
+    growth = (last[1] - first[1]) * 86400 / elapsed
+    days = (100 - last[1]) / growth if growth > 0 else None
     return {"growth": growth, "days": days}
