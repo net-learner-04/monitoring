@@ -3,18 +3,20 @@ Description=Monitoring read-only dashboard
 After=monitoring.service
 
 [Service]
-WorkingDirectory=@PROJECT_DIR@
+# A private view of the checkout avoids granting access to its parent directories.
+RuntimeDirectory=monitoring-dashboard
+WorkingDirectory=/run/monitoring-dashboard
 User=@ACCOUNT@
 Group=@ACCOUNT@
-ExecStart="@PROJECT_DIR@/.venv/bin/python" -m gunicorn --bind 127.0.0.1:8080 --workers 1 --threads 2 web.app:app
+ExecStart="@PYTHON@" -I -S -u systemd/launch.py gunicorn --bind 127.0.0.1:8080 --workers 1 --threads 2 web.app:app
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=tmpfs
-BindReadOnlyPaths="@PROJECT_DIR@"
+BindReadOnlyPaths="@PROJECT_DIR@:/run/monitoring-dashboard"
 ProtectSystem=strict
-InaccessiblePaths="-@PROJECT_DIR@/.env" "-@PROJECT_DIR@/log" "-@PROJECT_DIR@/.git"
+InaccessiblePaths=-/run/monitoring-dashboard/.env -/run/monitoring-dashboard/log -/run/monitoring-dashboard/.git
 
 [Install]
 WantedBy=multi-user.target
