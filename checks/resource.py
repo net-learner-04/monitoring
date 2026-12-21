@@ -56,7 +56,8 @@ class Sampler:
         for key in ("tx", "rx", "hdd_read", "hdd_write", "ssd_read", "ssd_write"):
             speed.setdefault(key, None)
         return dict(cpu=psutil.cpu_percent(), memory=memory.percent, memory_total=memory.total,
-                    memory_used=memory.total - memory.available, **speed)
+                    memory_used=memory.total - memory.available,
+                    tx_total=current.get('tx'), rx_total=current.get('rx'), **speed)
 
 
 def processes():
@@ -88,10 +89,14 @@ def system():
             result["os"] = platform.freedesktop_os_release()["PRETTY_NAME"]
         except (OSError, KeyError):
             pass
+    result["temperatures"] = {}
     if hasattr(psutil, "sensors_temperatures"):
         sensors = psutil.sensors_temperatures()
-        result["temp"] = max((entry.current for group in sensors.values() for entry in group
-                              if entry.current is not None), default=None)
+        for name, group in sensors.items():
+            readings = [entry.current for entry in group if entry.current is not None]
+            if readings:
+                result["temperatures"][name] = max(readings)
+        result["temp"] = max(result["temperatures"].values(), default=None)
     if platform.system() == "Linux":
         stats = os.statvfs("/")
         if stats.f_files:
