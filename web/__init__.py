@@ -1,1 +1,0 @@
-"""Optional read-only dashboard."""
