@@ -37,9 +37,14 @@ def installed(name):
     if not path.exists() and not fragment and not path.is_symlink():
         return None
     text = path.read_text(encoding="utf-8") if path.is_file() else ""
-    executable = "gunicorn" if "dashboard" in name else "main.py"
-    expected = any(line.startswith("ExecStart=") and "/.venv/bin/" in line and executable in line
-                   for line in text.splitlines())
+    module = "gunicorn" if "dashboard" in name else "main"
+    expected = any(
+        line.startswith("ExecStart=") and (
+            ("/.venv/bin/" in line and module in line)
+            or f" systemd/launch.py {module}" in line
+        )
+        for line in text.splitlines()
+    )
     if (path.is_symlink() or (fragment and Path(fragment) != path) or not expected
             or not re.search(r"^Description=(Server Monitor|Monitoring) (collector|read-only dashboard)$", text, re.M)):
         if name in LEGACY:
@@ -113,25 +118,53 @@ def prepare_database(previous, account):
         target.chmod(0o640)
 
 
+def base_python():
+    """Follow the venv symlink, or use its base interpreter for a copied venv."""
+    venv = (ROOT / ".venv").resolve()
+    for candidate in (sys.executable, getattr(sys, "_base_executable", None)):
+        if not candidate:
+            continue
+        path = Path(candidate).resolve()
+        if venv not in path.parents and path.is_file() and os.access(path, os.X_OK):
+            return str(path).replace("%", "%%")
+    raise RuntimeError("Cannot find the system Python used to create .venv.")
+
+
+def startup_error(services, reason):
+    details = []
+    for name in services:
+        state = ctl("show", "-p", "ActiveState,SubState,ExecMainStatus", name, check=False)
+        values = dict(line.split("=", 1) for line in state.stdout.splitlines() if "=" in line)
+        status = values.get("ExecMainStatus", "?")
+        if status == "203":
+            status = "203/EXEC"
+        details.append(f"{name}: {values.get('SubState', 'unknown')}, exit={status}")
+    logs = "journalctl -b --no-pager -l -n 50 -u " + " -u ".join(services)
+    return RuntimeError(f"Startup check failed ({reason}). {'; '.join(details)}. See {logs}")
+
+
 def wait_for_start(started, services):
     database = (ROOT / "monitor.db").as_uri() + "?mode=ro"
     opener = build_opener(ProxyHandler({}))
     deadline = time.monotonic() + 30
+    reason = "no fresh collector sample"
     while time.monotonic() < deadline:
         try:
             with closing(sqlite3.connect(database, uri=True, timeout=1)) as conn:
                 row = conn.execute("SELECT value FROM state WHERE key='live_at'").fetchone()
+            reason = "no fresh collector sample"
             if row and int(row[0]) >= started:
+                reason = "service is not active"
                 if DASHBOARD in services:
                     with opener.open(ADDRESS + "/api/overview", timeout=2) as response:
                         if json.load(response).get("live_at") != int(row[0]):
                             raise ValueError("Dashboard sample mismatch")
                 if all(ctl("is-active", "--quiet", name, check=False).returncode == 0 for name in services):
                     return
-        except (OSError, sqlite3.Error, ValueError):
-            pass
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            reason = str(exc)
         time.sleep(1)
-    raise RuntimeError("Startup check failed. See journalctl -u " + " -u ".join(services))
+    raise startup_error(services, reason)
 
 
 def install(dashboard):
@@ -151,10 +184,12 @@ def install(dashboard):
     account = "server-monitor" if "Group=server-monitor\n" in current else "monitoring-dashboard"
     ensure_account(account, dashboard)
     configure_webhook(previous)
+    python = base_python()
     rendered = {}
     for name in services:
         text = (ROOT / "systemd" / name).read_text(encoding="utf-8")
-        rendered[name] = text.replace("@ACCOUNT@", account).replace("@PROJECT_DIR@", str(ROOT).replace("%", "%%"))
+        text = text.replace("@ACCOUNT@", account).replace("@PYTHON@", python)
+        rendered[name] = text.replace("@PROJECT_DIR@", str(ROOT).replace("%", "%%"))
 
     managed = [name for name in services if existing[name]] + list(legacy)
     running = [name for name in managed if ctl("is-active", "--quiet", name, check=False).returncode == 0]
@@ -169,7 +204,10 @@ def install(dashboard):
             write_file(UNITS / name, text, 0o644)
         ctl("daemon-reload")
         started = int(time.time())
-        ctl("start", *services)
+        try:
+            ctl("start", *services)
+        except subprocess.CalledProcessError as exc:
+            raise startup_error(services, "systemctl start failed") from exc
         wait_for_start(started, services)
         changed_boot = True
         ctl("enable", *services)
