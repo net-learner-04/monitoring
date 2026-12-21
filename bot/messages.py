@@ -1,16 +1,15 @@
 """English Telegram views. Escape all host and measurement data before sending."""
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from datetime import datetime
 from html import escape
-from typing import Union
+from typing import Optional, Union
 
 import config
 import db
 import incident
 from bot.settings import limits
 
-LEVELS = {"warning": "Warning", "critical": "Critical", "normal": "Normal",
-          "recovery": "Recovered", "restored": "Restored", "reboot": "Restarted"}
 STATUS = ("Status", "status")
 SETTINGS = ("Settings", "settings")
 THRESHOLDS = ("Thresholds", "thresholds")
@@ -22,14 +21,14 @@ class View:
     title: str
     body: Union[str, list]
     rows: tuple = ()
-    footer: str = ""
-    host: bool = False
+    at: Optional[float] = field(default_factory=time.time)
+    status: str = ""
 
     def payload(self):
         # Only the renderer creates HTML. A pair is a label and an emphasized value.
         title = f"<b>{escape(self.title[:180])}</b>"
-        if self.host:
-            title += " · " + escape(config.HOSTNAME[:120])
+        if self.status:
+            title += " · " + escape(self.status)
         lines = self.body.splitlines() if isinstance(self.body, str) else self.body
         content = []
         remaining = 3000
@@ -47,8 +46,10 @@ class View:
                 break
             content.append(rendered)
         parts = [title, "\n".join(content).strip()]
-        if self.footer:
-            parts.append(f"<i>{escape(self.footer[:180])}</i>")
+        footer = config.HOSTNAME[:120]
+        if self.at is not None:
+            footer += " · " + clock(self.at)
+        parts.append(f"<i>{escape(footer)}</i>")
         keyboard = [[{"text": label, "callback_data": data} for label, data in row]
                     for row in self.rows]
         return dict(text="\n\n".join(filter(None, parts)), parse_mode="HTML",
@@ -64,8 +65,15 @@ def duration(seconds):
 
 
 def clock(ts, full=False):
-    fmt = "%b %d, %H:%M %Z" if full else "%H:%M:%S %Z"
+    fmt = "%b %d, %H:%M %Z" if full else "%H:%M %Z"
     return datetime.fromtimestamp(ts, config.TIMEZONE).strftime(fmt)
+
+
+def elapsed(seconds):
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    parts = [f"{n}{unit}" for n, unit in ((hours, "h"), (minutes, "m"), (secs, "s")) if n]
+    return " ".join(parts) if len(parts) > 1 else duration(seconds)
 
 
 def size(value):
@@ -78,7 +86,9 @@ def size(value):
 
 def uptime(seconds):
     minutes = max(0, seconds) // 60
-    return f"{minutes // 1440}d {minutes // 60 % 24}h {minutes % 60}m"
+    days, rest = divmod(minutes, 1440)
+    hours, minutes = divmod(rest, 60)
+    return " ".join(f"{n}{unit}" for n, unit in ((days, "d"), (hours, "h"), (minutes, "m")) if n) or "< 1m"
 
 
 def fresh(conn, group, now):
@@ -86,6 +96,25 @@ def fresh(conn, group, now):
     if ts and 0 <= now - ts <= 3 * config.INTERVALS[group]:
         return db.get(conn, group), ts
     return None, None
+
+
+def boundaries(rule):
+    return [("Warn above", f"{rule.warning:g}{rule.unit}"),
+            ("Critical above", f"{rule.critical:g}{rule.unit}")]
+
+
+def server_health(info, services, active, overrides):
+    levels = set(active)
+    for key in ("cpu", "memory", "disk"):
+        if info.get(key) is not None:
+            levels.add(incident.evaluate(key, info[key], overrides).severity)
+    if "critical" in levels or any(row["status"] != "active" for row in services or []):
+        return "Critical"
+    if "warning" in levels:
+        return "Warning"
+    if services is None or any(info.get(k) is None for k in ("cpu", "memory", "disk")):
+        return "Unavailable"
+    return "Healthy"
 
 
 def overview(conn, page, now):
@@ -99,46 +128,24 @@ def overview(conn, page, now):
         v = info.get(key)
         return incident.display(v, config.LABELS[key][1]) if v is not None else "—"
 
-    def health(keys):
-        levels = [incident.evaluate(k, info[k], overrides).severity
-                  for k in keys if info.get(k) is not None]
-        if not levels:
-            return "Unavailable"
-        return "Critical" if "critical" in levels else "Warning" if "warning" in levels else "Normal"
-
-    def boundaries(key):
-        rule = limits(key, overrides)
-        return [("Warn above", f"{rule.warning:g}{rule.unit}"),
-                ("Critical above", f"{rule.critical:g}{rule.unit}")]
-
     def totals(key):
         return f"{size(info.get(key+'_used'))} / {size(info.get(key+'_total'))}"
 
     svc = services or []
     up = sum(row["status"] == "active" for row in svc)
-    service_health = "Unavailable" if not services else ("Normal" if up == len(svc) else "Critical")
     boot = info.get("boot")
     since = uptime(now-boot) if boot else "—"
     stamp = system_at
     rows = [(("Refresh", page), STATUS)]
-    mark = "Normal" if stamp else "Unavailable"
+    status = ""
     if page == "status":
-        mark = health(["cpu", "memory", "disk"])
         active = [r[0] for r in conn.execute("SELECT severity FROM incidents WHERE resolved_at IS NULL")]
-        if "critical" in active or service_health == "Critical":
-            mark = "Critical"
-        elif "warning" in active and mark != "Critical":
-            mark = "Warning"
-        elif mark == "Normal" and not (live_at and system_at and service_at):
-            mark = "Unavailable"
+        status = server_health(info, services, active, overrides)
 
-        def usage(key):
-            total = info.get(key + "_total")
-            return value(key) + (f"  of {total / 2**30:.1f} GiB" if total else "")
-
-        lines = [("CPU", value("cpu")), ("Memory", usage("memory")),
-                 ("Disk /", usage("disk")), "", ("Services", f"{up}/{len(svc)} up" if svc else "—"),
-                 ("Uptime", since), ("Open incidents", str(len(active)))]
+        lines = [("CPU", value("cpu")), ("Memory", value("memory")), ("Disk", value("disk")),
+                 "", ("Services", f"{up}/{len(svc)} running" if svc else "—"), ("Uptime", since)]
+        if active:
+            lines.append(("Open incidents", len(active)))
         until = overrides.get("mute_until", 0)
         if until > now:
             lines.extend(["", ("Warnings muted until", clock(until))])
@@ -151,11 +158,10 @@ def overview(conn, page, now):
         key = "temp" if page == "temperature" else page
         if page in ("cpu", "memory"):
             stamp = live_at
-        mark = health([key])
         lines = [("Current", value(key))]
         if key == "cpu":
-            lines += [("Cores", info.get("cores", "—")), ("Load (1m)", info.get("load_average", "—")),
-                      ("Per core", value("load"))]
+            lines += [("Cores", info.get("cores", "—")), ("Load average (1m)", info.get("load_average", "—")),
+                      ("Load per core", value("load"))]
         elif key == "memory":
             lines += [("Used", totals("memory")), ("Swap", value("swap"))]
         elif key == "disk":
@@ -166,56 +172,46 @@ def overview(conn, page, now):
                               (kind.upper()+" write", value(kind+"_write"))]
             forecast, _ = fresh(conn, "forecast", now)
             if forecast and forecast["days"] is not None:
-                lines.append(f"Full in {forecast['days']:.1f} days")
+                lines.extend(["", ("Estimated time to full", f"{forecast['days']:.1f} days")])
         else:
             lines += [(name, f"{temp:g}°C") for name, temp in info.get("temperatures", {}).items()]
             if info.get("temp") is None:
                 lines.append("No sensor data")
-        lines.extend(["", *boundaries(key)])
+        lines.extend(["", *boundaries(limits(key, overrides))])
         rows.insert(0, (("Edit thresholds", "edit:"+key), ("Processes", "processes")))
     elif page == "network":
         stamp = live_at
-        mark = health(["rx", "tx"])
         lines = [("Download", value("rx")), ("Upload", value("tx")),
                  "", ("Received", size(info.get("rx_total"))), ("Sent", size(info.get("tx_total")))]
         rows.insert(0, (("Download limits", "edit:rx"), ("Upload limits", "edit:tx")))
     elif page == "services":
         stamp = service_at
-        mark = service_health
         lines = [(r["name"], r["status"]) for r in svc] or ["No service data"]
         ports, _ = fresh(conn, "ports", now)
         if ports:
             lines.append("")
         for row in ports or []:
             lines.append(("TCP "+str(row["port"]), "listening" if row["listening"] else "closed"))
-            if not row["listening"]:
-                mark = "Critical"
     elif page in ("processes", "ramtop"):
         sort = "cpu" if page == "processes" else "memory"
         lines = []
         for row in info.get("processes", {}).get(sort, []):
             if lines:
                 lines.append("")
-            lines.extend([row["name"], f"CPU {row['cpu'] or 0:.1f}% · RAM {row['memory']:.1f}%"])
+            lines.extend([row["name"], ("CPU", f"{row['cpu'] or 0:.1f}%"), ("Memory", f"{row['memory']:.1f}%")])
         if not lines:
             lines.append("No recent process data")
         rows.insert(0, (("By CPU", "processes"), ("By memory", "ramtop")))
     elif page == "uptime":
-        lines = [since, "Booted " + clock(boot, True) if boot else "Boot time unavailable"]
+        lines = [("Running for", since), ("Last boot", clock(boot, True) if boot else "—")]
     elif page == "more":
-        return View("More checks", config.HOSTNAME, (
+        return View("More Checks", "Choose a view.", (
             (("Processes", "processes"), ("Temperature", "temperature")),
             (("Uptime", "uptime"), ("Checks", "checks")),
             (("Help", "help"), STATUS)))
     else:
         security, _ = fresh(conn, "security", now)
         certs, _ = fresh(conn, "certificates", now)
-        mark = health(["swap", "file_descriptor", "zombie", "temp"])
-        if any(row["severity"] == "critical" for row in certs or []):
-            mark = "Critical"
-        elif mark != "Critical" and (any(row["severity"] == "warning" for row in certs or [])
-                              or ((security or {}).get("count") or 0) >= config.SECURITY_UPDATE_WARNING_COUNT):
-            mark = "Warning"
         lines = [("Swap", value("swap")), ("Open FDs", value("file_descriptor")),
                  ("Zombies", value("zombie")), ("Temperature", value("temp"))]
         if security:
@@ -224,32 +220,27 @@ def overview(conn, page, now):
         if certs:
             lines.append("")
             lines.extend((row["host"], row["detail"]) for row in certs)
-    title = {"cpu": "CPU", "ramtop": "Processes by memory",
-             "processes": "Processes by CPU"}.get(page, page.capitalize())
-    if mark in ("Warning", "Critical"):
-        title += " · " + mark
-    footer = "Checked " + clock(stamp) if stamp else "No recent sample"
-    if page == "status" and stamp and mark == "Normal":
-        footer = f"Normal · {clock(stamp)}"
-    elif mark == "Unavailable" and stamp:
-        footer = "Data unavailable · " + clock(stamp)
-    return View(title, lines, rows, footer, host=True)
+    titles = {"status": "Server Status", "cpu": "CPU Usage", "memory": "Memory Usage",
+              "disk": "Disk Usage", "ramtop": "Processes by Memory", "processes": "Processes by CPU",
+              "checks": "System Checks"}
+    if stamp is None and page not in ("processes", "ramtop", "services"):
+        lines = ["No recent sample.", "", *lines]
+    return View(titles.get(page, page.capitalize()), lines, rows, at=stamp, status=status)
 
 
 def thresholds(overrides, index):
     keys = PAGES[index]
-    lines = []
+    lines = ["Warning / Critical"]
     buttons = []
     for key in keys:
         rule = limits(key, overrides)
-        if lines:
-            lines.append("")
+        lines.append("")
         lines.append((rule.label, f"{rule.warning:g}{rule.unit} / {rule.critical:g}{rule.unit}"))
         buttons.append((rule.label, "edit:"+key))
     rows = [buttons[i:i+2] for i in range(0, len(buttons), 2)]
     rows += [[(str(n+1), f"limits:{n}") for n in range(len(PAGES))],
              [("Restore defaults", "reset"), STATUS]]
-    return View(f"Thresholds · {index+1}/{len(PAGES)}", lines, rows, "Warning / Critical")
+    return View(f"Thresholds · {index+1}/{len(PAGES)}", lines, rows)
 
 
 def incidents(conn):
@@ -264,17 +255,73 @@ def incidents(conn):
         if not closed and row["peak_value"] is not None:
             state = "Peak " + incident.display(row["peak_value"], row["unit"])
         if not closed:
-            state = " · ".join(filter(None, [LEVELS.get(row["severity"]), state]))
+            state = " · ".join(filter(None, [row["severity"].capitalize(), state]))
         if lines:
             lines.append("")
         lines.extend([(row["name"], state), clock(closed or row["started_at"], True)])
     return View("Incidents", lines or "No incidents.",
-                ((("Refresh", "incidents"), STATUS),), host=True)
+                ((("Refresh", "incidents"), STATUS),))
+
+
+def alert_title(item):
+    key, name, level = item["key"], item["name"], item["severity"]
+    if level == "reboot":
+        return "Server Restarted"
+    if level == "restored":
+        return f"{name} Restarted"
+    if key.startswith("port:"):
+        return "TCP Listener Restored" if level == "recovery" else "TCP Listener Down"
+    if level == "recovery":
+        return {"disk": "Disk Usage Recovered", "forecast": "Disk Forecast Improved",
+                "security": "Update Count Below Limit"}.get(key, f"{name} Recovered")
+    if key.startswith("service:"):
+        return f"{name} Unavailable"
+    if key.startswith("ssl:"):
+        return f"Certificate Issue · {name}"
+    titles = {
+        "cpu": "High CPU Usage", "memory": "High Memory Usage", "disk": "High Disk Usage",
+        "swap": "High Swap Usage", "inode": "High Inode Usage", "temp": "High Temperature",
+        "load": "High System Load", "tx": "High Upload Rate", "rx": "High Download Rate",
+        "zombie": "Excess Zombie Processes", "file_descriptor": "High File Descriptor Usage",
+        "forecast": "Disk Space Running Low", "security": "Pending Security Updates",
+    }
+    if key.startswith(("ssd_", "hdd_")):
+        drive, action = key.split("_", 1)
+        return f"High {drive.upper()} {action.title()} Rate"
+    return titles.get(key, name)
+
+
+def alert_body(item):
+    # Older outbox entries carry just the original plain-text summary.
+    if "elapsed" not in item:
+        return item["text"].replace(" · ", "\n")
+    lines = []
+    if item.get("current"):
+        lines.append(("Current", item["current"]))
+    if item.get("limit"):
+        label = "Critical threshold" if item["severity"] == "critical" else "Warning threshold"
+        lines.append((label, item["limit"]))
+    if item.get("peak"):
+        lines.append(("Peak", item["peak"]))
+    key = item["key"]
+    detail = item.get("detail")
+    if key.startswith("port:"):
+        lines.append(("Port", key.partition(":")[2]))
+    elif detail and key == "forecast":
+        for line in detail.replace(" · ", "\n").splitlines():
+            if line.startswith(("Free ", "Growth ")):
+                lines.append(tuple(line.split(" ", 1)))
+            else:
+                lines.append(line)
+    elif detail:
+        lines.append(("Details", detail))
+    if item["elapsed"]:
+        lines.extend(["", ("Duration", elapsed(item["elapsed"]))])
+    return lines or item["text"]
 
 
 def notification(item):
-    level, key = item["severity"], item["key"]
-    title = f"{item['name']} · {LEVELS.get(level, 'Notice')}"
+    key = item["key"]
     dest = {"tx": "network", "rx": "network", "temp": "temperature", "forecast": "disk",
             "load": "cpu", "inode": "disk", "swap": "memory"}.get(key, "checks")
     if key in ("cpu", "memory", "disk"):
@@ -290,4 +337,4 @@ def notification(item):
     if key in config.LABELS:
         rows.append([("Edit thresholds", "edit:"+key)])
     rows = [[(label, "open:" + action) for label, action in row] for row in rows]
-    return View(title, item["text"].replace(" · ", "\n"), rows, clock(item["time"], True), host=True)
+    return View(alert_title(item), alert_body(item), rows, at=item["time"])
