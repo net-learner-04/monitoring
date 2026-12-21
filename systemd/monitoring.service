@@ -5,7 +5,7 @@ After=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=@PROJECT_DIR@
-ExecStart="@PROJECT_DIR@/.venv/bin/python" -u main.py
+ExecStart="@PYTHON@" -I -S -u systemd/launch.py main
 Group=@ACCOUNT@
 UMask=0027
 Restart=on-failure
