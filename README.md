@@ -50,7 +50,8 @@ Only the configured administrator's private chat can query or change settings. T
 
 ## Alert behavior
 
-- Messages group related readings and emphasize values. Warning and Critical identify the two alert levels. Missing readings show a dash or an unavailable notice.
+- `/status` shows overall health beside the title. Detailed views group readings and emphasize values. The italic footer shows the server name and sample time, event time or menu time. Missing readings show a dash or an unavailable notice.
+- Alert titles describe the event, such as **High CPU Usage** or **CPU Recovered**. Resource alerts show the current value and the threshold crossed. Recovery messages include the peak and duration when available.
 - CPU, memory and transfer rates refresh every 10 seconds. Disk, temperature, service and port checks run every minute. Refresh reads the latest sample. Missing or stale samples are excluded.
 - Resource readings must stay strictly above a limit for 180 seconds by default. Service and port failures are immediate. Repeat alerts are limited to once per hour per unchanged incident, evaluated when the next sample arrives.
 - Warnings can be muted for 15 minutes to 6 hours. Critical alerts stay enabled. Recovery messages can be switched off separately.
