@@ -42,7 +42,7 @@ The installer keeps the project database and existing `monitoring.conf`. It repl
 | /incidents | Open and recent incidents |
 | /thresholds | Browse all limits, edit one pair or restore local defaults |
 | /settings | Alert preferences and timing summary |
-| /mute, /unmute | Pause or resume yellow alerts |
+| /mute, /unmute | Pause or resume warnings |
 | /history | Recent settings changes and undo |
 | /cancel, /help | Cancel pending input or list commands |
 
@@ -50,10 +50,10 @@ Only the configured administrator's private chat can query or change settings. T
 
 ## Alert behavior
 
-- 🟢 Normal or recovered. 🟡 Lower limit exceeded. 🔴 Upper limit exceeded or a service failure. ⚪ Unavailable data or informational event.
+- Messages group related readings and emphasize values. Warning and Critical identify the two alert levels. Missing readings show a dash or an unavailable notice.
 - CPU, memory and transfer rates refresh every 10 seconds. Disk, temperature, service and port checks run every minute. Refresh reads the latest sample. Missing or stale samples are excluded.
 - Resource readings must stay strictly above a limit for 180 seconds by default. Service and port failures are immediate. Repeat alerts are limited to once per hour per unchanged incident, evaluated when the next sample arrives.
-- Yellow alerts can be muted for 15 minutes to 6 hours. Red alerts stay enabled. Recovery messages can be switched off separately.
+- Warnings can be muted for 15 minutes to 6 hours. Critical alerts stay enabled. Recovery messages can be switched off separately.
 - The disk forecast needs at least a day of samples. The default warning horizon is seven days. Certificate and security checks run daily. Security updates are checked with dnf or yum.
 - Alerts are queued locally for up to a day during delivery failures. An offline host cannot report its own outage. Detecting that requires an external check.
 
