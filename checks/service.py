@@ -9,8 +9,17 @@ import db
 
 def systemctl(action, name):
     binary = shutil.which("systemctl") or "/usr/bin/systemctl"
-    result = subprocess.run([binary, action, name], capture_output=True, text=True, timeout=15)
+    result = subprocess.run([binary, "--no-ask-password", action, name], capture_output=True, text=True, timeout=15)
     return result.returncode, result.stdout.strip()
+
+
+def restart_due(name, now):
+    key = f"attempt:{name}"
+    with db.connect() as conn:
+        if now - db.get(conn, key, 0) < config.RESTART_COOLDOWN:
+            return False
+        db.put(conn, key, now)
+        return True
 
 
 def services():
@@ -23,12 +32,7 @@ def services():
             _, status = systemctl("is-active", name)
             row["status"] = status or "unknown"
             if config.AUTO_RESTART and status in ("failed", "inactive"):
-                key = f"attempt:{name}"
-                with db.connect() as conn:
-                    due = now - db.get(conn, key, 0) >= config.RESTART_COOLDOWN
-                    if due:
-                        db.put(conn, key, now)
-                if due:
+                if restart_due(name, now):
                     row["action"] = "Restart failed"
                     systemctl("restart", name)
                     _, status = systemctl("is-active", name)
