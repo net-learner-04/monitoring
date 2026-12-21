@@ -9,3 +9,4 @@ log/
 tests/
 test_*.py
 *_test.py
+monitoring.conf
