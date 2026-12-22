@@ -1,5 +1,6 @@
 """English Telegram views. Escape all host and measurement data before sending."""
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from html import escape
@@ -20,7 +21,7 @@ PAGES = [list(config.LABELS)[i:i+5] for i in range(0, len(config.LABELS), 5)]
 class View:
     title: str
     body: Union[str, list]
-    rows: tuple = ()
+    rows: Sequence[Sequence[tuple[str, str]]] = ()
     at: Optional[float] = field(default_factory=time.time)
     status: str = ""
 
@@ -52,12 +53,16 @@ class View:
         parts.append(f"<i>{escape(footer)}</i>")
         keyboard = [[{"text": label, "callback_data": data} for label, data in row]
                     for row in self.rows]
-        return dict(text="\n\n".join(filter(None, parts)), parse_mode="HTML",
-                    reply_markup={"inline_keyboard": keyboard},
-                    link_preview_options={"is_disabled": True})
+        return {
+            "text": "\n\n".join(filter(None, parts)), "parse_mode": "HTML",
+            "reply_markup": {"inline_keyboard": keyboard},
+            "link_preview_options": {"is_disabled": True},
+        }
 
 
 def duration(seconds):
+    if not seconds:
+        return "0 seconds"
     for amount, unit in ((3600, "hour"), (60, "minute"), (1, "second")):
         if seconds % amount == 0:
             count = seconds // amount
@@ -91,13 +96,6 @@ def uptime(seconds):
     return " ".join(f"{n}{unit}" for n, unit in ((days, "d"), (hours, "h"), (minutes, "m")) if n) or "< 1m"
 
 
-def fresh(conn, group, now):
-    ts = db.get(conn, group + "_at")
-    if ts and 0 <= now - ts <= 3 * config.INTERVALS[group]:
-        return db.get(conn, group), ts
-    return None, None
-
-
 def boundaries(rule):
     return [("Warn above", f"{rule.warning:g}{rule.unit}"),
             ("Critical above", f"{rule.critical:g}{rule.unit}")]
@@ -118,11 +116,23 @@ def server_health(info, services, active, overrides):
 
 
 def overview(conn, page, now):
-    live, live_at = fresh(conn, "live", now)
-    system, system_at = fresh(conn, "system", now)
-    services, service_at = fresh(conn, "services", now)
-    info = {**(system or {}), **(live or {})}
-    overrides = db.get(conn, "overrides", {})
+    if page == "more":
+        return View("More Checks", "Choose a view.", (
+            (("Processes", "processes"), ("Temperature", "temperature")),
+            (("Uptime", "uptime"), ("Checks", "checks")),
+            (("Help", "help"), STATUS)))
+
+    # Do not load service or process snapshots for unrelated views.
+    info = {}
+    stamp = None
+    if page not in ("network", "services"):
+        system, stamp = db.fresh(conn, "system", now)
+        info.update(system or {})
+    if page in ("status", "cpu", "memory", "network", "disk"):
+        live, live_at = db.fresh(conn, "live", now)
+        info.update(live or {})
+        if page != "disk":
+            stamp = live_at
 
     def value(key):
         v = info.get(key)
@@ -131,33 +141,30 @@ def overview(conn, page, now):
     def totals(key):
         return f"{size(info.get(key+'_used'))} / {size(info.get(key+'_total'))}"
 
-    svc = services or []
-    up = sum(row["status"] == "active" for row in svc)
     boot = info.get("boot")
     since = uptime(now-boot) if boot else "—"
-    stamp = system_at
     rows = [(("Refresh", page), STATUS)]
     status = ""
     if page == "status":
+        services, _ = db.fresh(conn, "services", now)
+        up = sum(row["status"] == "active" for row in services or [])
+        overrides = db.get(conn, "overrides", {})
         active = [r[0] for r in conn.execute("SELECT severity FROM incidents WHERE resolved_at IS NULL")]
         status = server_health(info, services, active, overrides)
 
         lines = [("CPU", value("cpu")), ("Memory", value("memory")), ("Disk", value("disk")),
-                 "", ("Services", f"{up}/{len(svc)} running" if svc else "—"), ("Uptime", since)]
+                 "", ("Services", f"{up}/{len(services)} running" if services else "—"), ("Uptime", since)]
         if active:
             lines.append(("Open incidents", len(active)))
         until = overrides.get("mute_until", 0)
         if until > now:
             lines.extend(["", ("Warnings muted until", clock(until))])
-        stamp = live_at
         rows = [(("CPU", "cpu"), ("Memory", "memory"), ("Disk", "disk")),
                 (("Network", "network"), ("Services", "services")),
                 (("Incidents", "incidents"), THRESHOLDS),
                 (("More", "more"), SETTINGS, ("Refresh", "status"))]
     elif page in ("cpu", "memory", "disk", "temperature"):
         key = "temp" if page == "temperature" else page
-        if page in ("cpu", "memory"):
-            stamp = live_at
         lines = [("Current", value(key))]
         if key == "cpu":
             lines += [("Cores", info.get("cores", "—")), ("Load average (1m)", info.get("load_average", "—")),
@@ -170,24 +177,24 @@ def overview(conn, page, now):
                 if any(info.get(kind + k) is not None for k in ("_read", "_write")):
                     lines += ["", (kind.upper()+" read", value(kind+"_read")),
                               (kind.upper()+" write", value(kind+"_write"))]
-            forecast, _ = fresh(conn, "forecast", now)
+            forecast, _ = db.fresh(conn, "forecast", now)
             if forecast and forecast["days"] is not None:
                 lines.extend(["", ("Estimated time to full", f"{forecast['days']:.1f} days")])
         else:
             lines += [(name, f"{temp:g}°C") for name, temp in info.get("temperatures", {}).items()]
             if info.get("temp") is None:
                 lines.append("No sensor data")
-        lines.extend(["", *boundaries(limits(key, overrides))])
+        rule = limits(key, db.get(conn, "overrides", {}))
+        lines.extend(["", *boundaries(rule)])
         rows.insert(0, (("Edit thresholds", "edit:"+key), ("Processes", "processes")))
     elif page == "network":
-        stamp = live_at
         lines = [("Download", value("rx")), ("Upload", value("tx")),
                  "", ("Received", size(info.get("rx_total"))), ("Sent", size(info.get("tx_total")))]
         rows.insert(0, (("Download limits", "edit:rx"), ("Upload limits", "edit:tx")))
     elif page == "services":
-        stamp = service_at
-        lines = [(r["name"], r["status"]) for r in svc] or ["No service data"]
-        ports, _ = fresh(conn, "ports", now)
+        services, stamp = db.fresh(conn, "services", now)
+        lines = [(r["name"], r["status"]) for r in services or []] or ["No service data"]
+        ports, _ = db.fresh(conn, "ports", now)
         if ports:
             lines.append("")
         for row in ports or []:
@@ -204,14 +211,9 @@ def overview(conn, page, now):
         rows.insert(0, (("By CPU", "processes"), ("By memory", "ramtop")))
     elif page == "uptime":
         lines = [("Running for", since), ("Last boot", clock(boot, True) if boot else "—")]
-    elif page == "more":
-        return View("More Checks", "Choose a view.", (
-            (("Processes", "processes"), ("Temperature", "temperature")),
-            (("Uptime", "uptime"), ("Checks", "checks")),
-            (("Help", "help"), STATUS)))
     else:
-        security, _ = fresh(conn, "security", now)
-        certs, _ = fresh(conn, "certificates", now)
+        security, _ = db.fresh(conn, "security", now)
+        certs, _ = db.fresh(conn, "certificates", now)
         lines = [("Swap", value("swap")), ("Open FDs", value("file_descriptor")),
                  ("Zombies", value("zombie")), ("Temperature", value("temp"))]
         if security:
