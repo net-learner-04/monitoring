@@ -1,8 +1,8 @@
-"""Install project-local services. Invoked by setup.sh with the virtualenv Python."""
+"""Install the collector from this checkout and migrate known older units."""
 import configparser
 import getpass
 import os
-import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -26,6 +26,34 @@ def ctl(*args, check=True):
     return subprocess.run(["systemctl", *args], check=check, text=True, stdout=subprocess.PIPE)
 
 
+def recognized(name, text):
+    """Match our launchers, including releases that ran directly from .venv."""
+    dashboard = "dashboard" in name
+    role = "read-only dashboard" if dashboard else "collector"
+    lines = text.splitlines()
+    if not any(f"Description={app} {role}" in lines for app in ("Server Monitor", "Monitoring")):
+        return False
+    commands = [line.partition("=")[2] for line in lines if line.startswith("ExecStart=")]
+    if len(commands) != 1:
+        return False
+    try:
+        executable, *args = shlex.split(commands[0])
+    except ValueError:
+        return False
+    while args and args[0] in ("-I", "-S", "-u"):
+        args.pop(0)
+    module = "gunicorn" if dashboard else "main"
+    if args[:2] == ["systemd/launch.py", module]:
+        return len(args) == 2 or (dashboard and "web.app:app" in args)
+    if "/.venv/bin/" not in executable:
+        return False
+    if not dashboard:
+        return args == ["main.py"]
+    if executable.endswith("/gunicorn"):
+        return "web.app:app" in args
+    return args[:2] == ["-m", "gunicorn"] and (len(args) == 2 or "web.app:app" in args)
+
+
 def installed(name):
     """Do not overwrite or retire a different application with the same unit name."""
     path = UNITS / name
@@ -35,21 +63,13 @@ def installed(name):
     fragment = result.stdout.strip()
     if not path.exists() and not fragment and not path.is_symlink():
         return None
-    text = path.read_text(encoding="utf-8") if path.is_file() else ""
-    module = "gunicorn" if "dashboard" in name else "main"
-    expected = any(
-        line.startswith("ExecStart=") and (
-            ("/.venv/bin/" in line and module in line)
-            or f" systemd/launch.py {module}" in line
-        )
-        for line in text.splitlines()
-    )
-    if (path.is_symlink() or (fragment and Path(fragment) != path) or not expected
-            or not re.search(r"^Description=(Server Monitor|Monitoring) (collector|read-only dashboard)$", text, re.M)):
-        if name == COLLECTOR:
-            raise RuntimeError(f"Unrelated unit found: {name}. No services changed.")
-        return None
-    return text
+    if not path.is_symlink() and path.is_file() and (not fragment or Path(fragment) == path):
+        text = path.read_text(encoding="utf-8")
+        if recognized(name, text):
+            return text
+    if name == COLLECTOR:
+        raise RuntimeError(f"Unrelated unit found: {name}. No services changed.")
+    return None
 
 
 def write_file(path, text, mode):
@@ -92,9 +112,8 @@ def prepare_database(previous):
             with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as old:
                 with closing(sqlite3.connect(snapshot)) as new:
                     old.backup(new)
+            snapshot.chmod(0o600)
             os.replace(snapshot, target)
-    if target.exists():
-        target.chmod(0o600)
 
 
 def base_python():
@@ -109,20 +128,18 @@ def base_python():
     raise RuntimeError("Cannot find the system Python used to create .venv.")
 
 
-def startup_error(services, reason):
-    details = []
-    for name in services:
-        state = ctl("show", "-p", "ActiveState,SubState,ExecMainStatus", name, check=False)
-        values = dict(line.split("=", 1) for line in state.stdout.splitlines() if "=" in line)
-        status = values.get("ExecMainStatus", "?")
-        if status == "203":
-            status = "203/EXEC"
-        details.append(f"{name}: {values.get('SubState', 'unknown')}, exit={status}")
-    logs = "journalctl -b --no-pager -l -n 50 -u " + " -u ".join(services)
-    return RuntimeError(f"Startup check failed ({reason}). {'; '.join(details)}. See {logs}")
+def startup_error(reason):
+    state = ctl("show", "-p", "SubState,ExecMainStatus", COLLECTOR, check=False)
+    values = dict(line.split("=", 1) for line in state.stdout.splitlines() if "=" in line)
+    status = values.get("ExecMainStatus", "?")
+    if status == "203":
+        status = "203/EXEC"
+    return RuntimeError(f"Startup check failed ({reason}). {COLLECTOR}: "
+                        f"{values.get('SubState', 'unknown')}, exit={status}. "
+                        f"See journalctl -b --no-pager -l -n 50 -u {COLLECTOR}")
 
 
-def wait_for_start(started, services):
+def wait_for_start(started):
     database = (ROOT / "monitor.db").as_uri() + "?mode=ro"
     deadline = time.monotonic() + 30
     reason = "no fresh collector sample"
@@ -131,23 +148,22 @@ def wait_for_start(started, services):
             with closing(sqlite3.connect(database, uri=True, timeout=1)) as conn:
                 row = conn.execute("SELECT value FROM state WHERE key='live_at'").fetchone()
             reason = "no fresh collector sample"
-            if row and int(row[0]) > started:
+            if row and started < int(row[0]) <= time.time():
                 reason = "service is not active"
-                if all(ctl("is-active", "--quiet", name, check=False).returncode == 0 for name in services):
+                if ctl("is-active", "--quiet", COLLECTOR, check=False).returncode == 0:
                     return
         except (OSError, sqlite3.Error, ValueError) as exc:
             reason = str(exc)
         time.sleep(1)
-    raise startup_error(services, reason)
+    raise startup_error(reason)
 
 
 def install():
-    services = [COLLECTOR]
-    existing = {COLLECTOR: installed(COLLECTOR)}
-    legacy = {name: text for name in [DASHBOARD, *LEGACY.values()] if (text := installed(name))}
+    existing = {name: text for name in (*LEGACY, *LEGACY.values()) if (text := installed(name))}
+    legacy = [name for name in existing if name != COLLECTOR]
     previous = ROOT
     for name in (COLLECTOR, LEGACY[COLLECTOR]):
-        if existing.get(name) or legacy.get(name):
+        if name in existing:
             directory = ctl("show", "-p", "WorkingDirectory", "--value", name).stdout.strip()
             if Path(directory).is_absolute() and (Path(directory) / "main.py").is_file():
                 previous = Path(directory)
@@ -164,47 +180,49 @@ def install():
     new_env = credentials(previous)
     unit = (ROOT / "systemd" / COLLECTOR).read_text(encoding="utf-8")
     unit = unit.replace("@PYTHON@", base_python()).replace("@PROJECT_DIR@", str(ROOT).replace("%", "%%"))
-    managed = [name for name in services if existing[name]] + list(legacy)
-    running = [name for name in managed if ctl("is-active", "--quiet", name, check=False).returncode == 0]
-    enabled = [name for name in managed if ctl("is-enabled", "--quiet", name, check=False).returncode == 0]
+    running = [name for name in existing if ctl("is-active", "--quiet", name, check=False).returncode == 0]
+    enabled = [name for name in existing if ctl("is-enabled", "--quiet", name, check=False).returncode == 0]
     retiring = [name for name in legacy if name in enabled]
     changed_boot = False
     try:
         # is-active also returns false during an automatic restart.
-        if managed:
-            ctl("stop", *managed)
+        if existing:
+            ctl("stop", *existing)
         prepare_database(previous)
         write_file(env, new_env, 0o600)
         write_file(UNITS / COLLECTOR, unit, 0o644)
         ctl("daemon-reload")
         started = int(time.time())
         try:
-            ctl("start", *services)
+            ctl("start", COLLECTOR)
         except subprocess.CalledProcessError as exc:
-            raise startup_error(services, "systemctl start failed") from exc
-        wait_for_start(started, services)
+            raise startup_error("systemctl start failed") from exc
+        wait_for_start(started)
         changed_boot = True
-        ctl("enable", *services)
+        ctl("enable", COLLECTOR)
         if retiring:
             ctl("disable", *retiring)
         for name in legacy:
             (UNITS / name).unlink()
         if legacy:
             ctl("daemon-reload")
+        # Until this point rollback may need the old dashboard's group access.
+        database = ROOT / "monitor.db"
+        if database.exists():
+            database.chmod(0o600)
     except (Exception, KeyboardInterrupt):
         print("Restoring the previous service definitions.", file=sys.stderr)
-        ctl("stop", *services, check=False)
+        ctl("stop", COLLECTOR, check=False)
         if changed_boot:
-            ctl("disable", *services, check=False)
+            ctl("disable", COLLECTOR, check=False)
         if saved is None:
             env.unlink(missing_ok=True)
         else:
             write_file(env, saved, 0o600)
-        for name, text in {**existing, **legacy}.items():
-            if text is None:
-                (UNITS / name).unlink(missing_ok=True)
-            else:
-                write_file(UNITS / name, text, 0o644)
+        if COLLECTOR not in existing:
+            (UNITS / COLLECTOR).unlink(missing_ok=True)
+        for name, text in existing.items():
+            write_file(UNITS / name, text, 0o644)
         ctl("daemon-reload", check=False)
         if changed_boot and enabled:
             ctl("enable", *enabled, check=False)
