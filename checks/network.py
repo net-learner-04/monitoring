@@ -8,12 +8,16 @@ import config
 
 
 def ports():
+    if not config.LISTENING_PORTS:
+        return []
     connections = psutil.net_connections(kind="tcp")
     listening = {c.laddr.port for c in connections if c.status == psutil.CONN_LISTEN}
     return [{"port": port, "listening": port in listening} for port in config.LISTENING_PORTS]
 
 
 def certificates():
+    if not config.SSL_DOMAINS:
+        return []
     context = ssl.create_default_context()
     results = []
     for host in config.SSL_DOMAINS:
