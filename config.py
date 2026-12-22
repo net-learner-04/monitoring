@@ -13,6 +13,7 @@ TOP_PROCESS_COUNT = 5
 METRIC_DAYS = 7
 INCIDENT_DAYS = 90
 ALERT_DAYS = 30
+OUTBOX_SECONDS = 24 * 60 * 60
 
 LABELS = {
     "cpu": ("CPU", "%"), "memory": ("Memory", "%"), "disk": ("Disk /", "%"),
@@ -69,8 +70,9 @@ def positive(section, name):
     return value
 
 
-def items(name):
-    return [x.strip() for x in settings["services"][name].split(",") if x.strip()]
+def items(name, convert=str):
+    entries = settings["services"][name].split(",")
+    return list(dict.fromkeys(convert(x.strip()) for x in entries if x.strip()))
 
 
 settings = read_settings()
@@ -89,7 +91,7 @@ for key in LABELS:
 SERVICES = items("watch")
 if any(not re.fullmatch(r"[a-zA-Z0-9_][\w@.:-]*", name) for name in SERVICES):
     raise ValueError("Invalid service name.")
-LISTENING_PORTS = [int(port) for port in items("ports")]
+LISTENING_PORTS = items("ports", int)
 if any(not 1 <= port <= 65535 for port in LISTENING_PORTS):
     raise ValueError("Invalid TCP port.")
 SSL_DOMAINS = items("ssl_domains")
