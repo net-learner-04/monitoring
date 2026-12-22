@@ -34,8 +34,11 @@ def revision(conn):
 
 def stage(conn, now, admin, description, after):
     nonce = secrets.token_hex(8)
-    db.put(conn, "proposal", dict(nonce=nonce, expires=now + LIFETIME, admin=admin,
-                                  revision=revision(conn), after=after, description=description))
+    db.put(conn, "editing", None)
+    db.put(conn, "proposal", {
+        "nonce": nonce, "expires": now + LIFETIME, "admin": admin,
+        "revision": revision(conn), "after": after, "description": description,
+    })
     return nonce
 
 
@@ -46,14 +49,13 @@ def apply(conn, now, admin, nonce):
         raise ValueError("Confirmation expired. Open /settings again.")
     before = db.get(conn, "overrides", {})
     after = request["after"]
-    pending = db.get(conn, "pending", {})
-    modified = set(db.get(conn, "recheck", []))
-    for key in config.THRESHOLDS:
-        if limits(key, before) != limits(key, after):
+    changed = {key for key in config.THRESHOLDS if limits(key, before) != limits(key, after)}
+    if changed:
+        pending = db.get(conn, "pending", {})
+        for key in changed:
             pending.pop(key, None)
-            modified.add(key)
-    db.put(conn, "pending", pending)
-    db.put(conn, "recheck", sorted(modified))
+        db.put(conn, "pending", pending)
+        db.put(conn, "recheck", sorted(changed.union(db.get(conn, "recheck", []))))
     db.put(conn, "overrides", after)
     db.put(conn, "proposal", None)
     cursor = conn.execute("""INSERT INTO changes(changed_at,admin,description,previous,current)
