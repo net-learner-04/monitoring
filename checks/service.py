@@ -26,8 +26,7 @@ def services():
     results = []
     for name in config.SERVICES:
         now = int(time.time())
-        row = dict(name=name, auto_restart=config.AUTO_RESTART, status="unknown",
-                   action="", checked_at=now)
+        row = dict(name=name, status="unknown", action="")
         try:
             _, status = systemctl("is-active", name)
             row["status"] = status or "unknown"
