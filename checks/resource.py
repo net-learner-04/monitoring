@@ -1,8 +1,8 @@
 """Non-blocking CPU, process and throughput sampling."""
+import math
 import os
-import platform
-import socket
 import time
+from heapq import nlargest
 from pathlib import Path
 
 import psutil
@@ -23,9 +23,18 @@ def disk_types():
 
 
 def counters(types):
-    net = psutil.net_io_counters()
+    try:
+        net = psutil.net_io_counters()
+    except OSError:
+        net = None
     totals = {"tx": net.bytes_sent, "rx": net.bytes_recv} if net else {}
-    for name, io in (psutil.disk_io_counters(perdisk=True) or {}).items():
+    if not types:
+        return totals
+    try:
+        devices = psutil.disk_io_counters(perdisk=True) or {}
+    except OSError:
+        return totals
+    for name, io in devices.items():
         if name in types:
             for field in ("read", "write"):
                 key = f"{types[name]}_{field}"
@@ -66,12 +75,26 @@ def processes():
     for process in psutil.process_iter(["name", "status", "memory_percent", "cpu_percent"]):
         info = process.info
         zombies += info["status"] == psutil.STATUS_ZOMBIE
-        rows.append(dict(pid=process.pid, name=info["name"] or "Unknown",
+        rows.append(dict(name=info["name"] or "Unknown",
                          cpu=info["cpu_percent"], memory=round(info["memory_percent"] or 0, 2)))
     top = {}
     for key in ("cpu", "memory"):
-        top[key] = sorted(rows, key=lambda row: row[key] or 0, reverse=True)[:config.TOP_PROCESS_COUNT]
+        top[key] = nlargest(config.TOP_PROCESS_COUNT, rows, key=lambda row, field=key: row[field] or 0)
     return zombies, top
+
+
+def temperatures():
+    try:
+        sensors = psutil.sensors_temperatures()
+    except (AttributeError, OSError):
+        return {}
+    result = {}
+    for name, group in sensors.items():
+        readings = [entry.current for entry in group
+                    if entry.current is not None and math.isfinite(entry.current)]
+        if readings:
+            result[name] = max(readings)
+    return result
 
 
 def system():
@@ -79,31 +102,21 @@ def system():
     zombies, top = processes()
     count = psutil.cpu_count() or 1
     load = psutil.getloadavg()[0]
-    result = dict(hostname=socket.gethostname(), os=platform.system(), kernel=platform.release(),
-                  boot=int(psutil.boot_time()), cores=count, load=round(load / count, 3),
+    sensors = temperatures()
+    result = dict(boot=int(psutil.boot_time()), cores=count, load=round(load / count, 3),
                   load_average=round(load, 2), disk=disk.percent, disk_total=disk.total,
                   disk_used=disk.used, disk_free=disk.free, swap=psutil.swap_memory().percent,
-                  zombie=zombies, processes=top, inode=None, file_descriptor=None, temp=None)
-    if hasattr(platform, "freedesktop_os_release") and platform.system() == "Linux":
-        try:
-            result["os"] = platform.freedesktop_os_release()["PRETTY_NAME"]
-        except (OSError, KeyError):
-            pass
-    result["temperatures"] = {}
-    if hasattr(psutil, "sensors_temperatures"):
-        sensors = psutil.sensors_temperatures()
-        for name, group in sensors.items():
-            readings = [entry.current for entry in group if entry.current is not None]
-            if readings:
-                result["temperatures"][name] = max(readings)
-        result["temp"] = max(result["temperatures"].values(), default=None)
-    if platform.system() == "Linux":
+                  zombie=zombies, processes=top, inode=None, file_descriptor=None,
+                  temperatures=sensors, temp=max(sensors.values(), default=None))
+    try:
         stats = os.statvfs("/")
         if stats.f_files:
             result["inode"] = round(100 * (1 - stats.f_ffree / stats.f_files), 2)
-        try:
-            used, _, maximum = Path("/proc/sys/fs/file-nr").read_text().split()
-            result["file_descriptor"] = round(int(used) / int(maximum) * 100, 2)
-        except (OSError, ValueError, ZeroDivisionError):
-            pass
+    except (AttributeError, OSError):
+        pass
+    try:
+        used, _, maximum = Path("/proc/sys/fs/file-nr").read_text().split()
+        result["file_descriptor"] = round(int(used) / int(maximum) * 100, 2)
+    except (OSError, ValueError, ZeroDivisionError):
+        pass
     return result
