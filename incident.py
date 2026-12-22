@@ -34,13 +34,35 @@ def display(value, unit):
     return f"{value:g}{unit}" if value is not None else ""
 
 
+def target_enabled(key):
+    """Only explicitly configured targets can be removed from monitoring."""
+    kind, _, target = key.partition(":")
+    if kind == "service":
+        return target in config.SERVICES
+    if kind == "port":
+        return any(target == str(port) for port in config.LISTENING_PORTS)
+    if kind == "ssl":
+        return target in config.SSL_DOMAINS
+    return True
+
+
+def close_removed_targets(conn, now):
+    """Retire checks removed from the local file without sending recovery notices."""
+    open_rows = conn.execute("SELECT id,key FROM incidents WHERE resolved_at IS NULL").fetchall()
+    for row in open_rows:
+        if not target_enabled(row["key"]):
+            conn.execute("UPDATE incidents SET resolved_at=?,detail=? WHERE id=?",
+                         (now, "Closed after target removal", row["id"]))
+
+
 def enqueue(conn, now, key, name, severity, text, **fields):
     if severity == "warning" and now < db.get(conn, "overrides", {}).get("mute_until", 0):
-        return
+        return False
     if severity == "recovery" and not db.get(conn, "overrides", {}).get("recovery", config.RECOVERY):
-        return
+        return False
     event = dict(key=key, name=name, severity=severity, text=text, time=now, **fields)
     conn.execute("INSERT INTO outbox(payload,created_at) VALUES (?,?)", (json.dumps(event), now))
+    return True
 
 
 def event(conn, now, key, name, severity, detail):
@@ -54,14 +76,13 @@ def update(conn, reading, now, pending=None, recheck=False):
     key = reading.key
     active = conn.execute("SELECT * FROM incidents WHERE key=? AND resolved_at IS NULL",
                           (key,)).fetchone()
-    if recheck and active and reading.severity == "normal":
-        conn.execute("UPDATE incidents SET resolved_at=?,detail=? WHERE id=?",
-                     (now, "Closed after threshold change", active["id"]))
-        return
     if reading.severity == "normal":
         if pending is not None:
             pending.pop(key, None)
-        if active:
+        if active and recheck:
+            conn.execute("UPDATE incidents SET resolved_at=?,detail=? WHERE id=?",
+                         (now, "Closed after threshold change", active["id"]))
+        elif active:
             resolve(conn, active, reading, now)
         return
 
@@ -103,22 +124,23 @@ def update(conn, reading, now, pending=None, recheck=False):
                             WHERE id=?""", (*fields, active["id"]))
         if reading.severity == active["severity"]:
             last = db.get(conn, "notified:" + key, active["started_at"])
-            if now - last < config.REMINDER_SECONDS:
+            if last is not None and now - last < config.REMINDER_SECONDS:
                 return
     else:
         conn.execute("""INSERT INTO incidents
             (key,name,severity,initial_value,peak_value,threshold,unit,detail,started_at)
             VALUES (?,?,?,?,?,?,?,?,?)""", (key, reading.name, reading.severity, initial,
                                             peak, reading.threshold, reading.unit, reading.detail, start))
-    db.put(conn, "notified:" + key, now)
-    elapsed = now - (active["started_at"] if active else start)
+    elapsed = max(0, now - (active["started_at"] if active else start))
     text = reading.detail or (f"Now {display(reading.value, reading.unit)} · "
                               f"Limit {display(reading.threshold, reading.unit)}")
     if elapsed:
         text += f" · {elapsed // 60}m {elapsed % 60}s"
-    enqueue(conn, now, key, reading.name, reading.severity, text,
-            current=display(reading.value, reading.unit), limit=display(reading.threshold, reading.unit),
-            detail=reading.detail, elapsed=max(0, elapsed))
+    queued = enqueue(conn, now, key, reading.name, reading.severity, text,
+                     current=display(reading.value, reading.unit), limit=display(reading.threshold, reading.unit),
+                     detail=reading.detail, elapsed=elapsed)
+    # A muted alert is still due if the condition persists when warnings resume.
+    db.put(conn, "notified:" + key, now if queued else None)
 
 
 def resolve(conn, active, reading, now):
@@ -142,6 +164,7 @@ def resources(conn, values, now):
     overrides = db.get(conn, "overrides", {})
     modified = set(db.get(conn, "recheck", []))
     before = {key: sample.copy() for key, sample in pending.items()}
+    rechecks = len(modified)
     for key in config.THRESHOLDS:
         if key not in values:
             continue
@@ -151,8 +174,8 @@ def resources(conn, values, now):
             pending.pop(key, None)
             continue
         update(conn, evaluate(key, value, overrides), now, pending, key in modified)
-        if key in modified:
-            modified.remove(key)
-            db.put(conn, "recheck", sorted(modified))
+        modified.discard(key)
+    if len(modified) != rechecks:
+        db.put(conn, "recheck", sorted(modified))
     if pending != before:
         db.put(conn, "pending", pending)
