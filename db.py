@@ -66,7 +66,8 @@ def get(conn, key, default=None):
 
 def put(conn, key, value):
     conn.execute("""INSERT INTO state VALUES (?, ?) ON CONFLICT(key)
-                    DO UPDATE SET value=excluded.value""", (key, json.dumps(value)))
+                    DO UPDATE SET value=excluded.value
+                    WHERE state.value != excluded.value""", (key, json.dumps(value)))
 
 
 def migrate_legacy(conn):
@@ -94,12 +95,24 @@ def migrate_legacy(conn):
                           "Imported from previous monitor"))
 
 
+def has_alerts(conn):
+    return conn.execute("SELECT 1 FROM outbox LIMIT 1").fetchone() is not None
+
+
+def fresh(conn, group, now):
+    """Exclude stale and future samples from both history and Telegram views."""
+    checked = get(conn, group + "_at")
+    if checked and 0 <= now - checked <= 3 * config.INTERVALS[group]:
+        return get(conn, group), checked
+    return None, None
+
+
 def record_metrics(conn, now):
     values = {}
     for group in ("system", "live"):
-        checked = get(conn, group + "_at")
-        if checked and now - checked <= 3 * config.INTERVALS[group]:
-            values.update(get(conn, group, {}))
+        data, _ = fresh(conn, group, now)
+        if data:
+            values.update(data)
     if not values:
         return
     fields = ", ".join(METRICS)
@@ -113,4 +126,4 @@ def prune(conn, now):
     conn.execute("DELETE FROM incidents WHERE resolved_at<?", (now - config.INCIDENT_DAYS * 86400,))
     cutoff = datetime.fromtimestamp(max(0, now - config.ALERT_DAYS * 86400)).isoformat()
     conn.execute("DELETE FROM alert_history WHERE sent_at<?", (cutoff,))
-    conn.execute("DELETE FROM outbox WHERE created_at<?", (now - 86400,))
+    conn.execute("DELETE FROM outbox WHERE created_at<?", (now - config.OUTBOX_SECONDS,))
