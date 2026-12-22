@@ -38,7 +38,8 @@ def process_check(conn, name, data, now):
             previous = db.get(conn, "boot_epoch")
             if previous is not None and abs(previous - data["boot"]) > 2:
                 incident.event(conn, now, "reboot", "System", "reboot", "Boot time changed")
-            db.put(conn, "boot_epoch", data["boot"])
+            if previous != data["boot"]:
+                db.put(conn, "boot_epoch", data["boot"])
     elif name == "services":
         process_services(conn, data, now)
     elif name == "ports":
@@ -75,6 +76,7 @@ def save(name, data, now):
         db.put(conn, name, data)
         db.put(conn, name + "_at", now)
         process_check(conn, name, data, now)
+        return db.has_alerts(conn)
 
 
 def maintenance(name, now):
@@ -88,6 +90,8 @@ def maintenance(name, now):
             db.put(conn, name, data)
             db.put(conn, "forecast_at", now)
             process_check(conn, name, data, now)
+            return db.has_alerts(conn)
+    return False
 
 
 def run(stop, bot):
@@ -96,12 +100,14 @@ def run(stop, bot):
     with db.connect() as conn:
         # A monitoring gap cannot count toward continuous over-threshold time.
         db.put(conn, "pending", {})
+        incident.close_removed_targets(conn, now)
         db.prune(conn, now)
+        alerts_due = db.has_alerts(conn)
     sampler = resource.Sampler()
     tasks = {"live": sampler.sample, "system": resource.system, "ports": network.ports,
              "services": service.services, "certificates": network.certificates,
              "security": system.security}
-    due = {name: 0 for name in config.INTERVALS}
+    due = dict.fromkeys(config.INTERVALS, 0)
     start = time.monotonic()
     due["live"] = start + 1
     due["history"] = due["forecast"] = start + 2
@@ -124,7 +130,7 @@ def run(stop, bot):
                         due[name] = tick + (2 if result else backoff)
                         backoff = 5 if result else min(300, backoff * 2)
                     else:
-                        save(name, result, now)
+                        alerts_due = save(name, result, now)
                 except Exception:
                     logging.exception("Background task failed (%s)", name)
                     due[name] = tick + 60
@@ -134,14 +140,17 @@ def run(stop, bot):
                 due[name] = tick + config.INTERVALS.get(name, 2)
                 try:
                     if name == "delivery":
-                        pending[name] = pool.submit(bot.deliver)
+                        # The collector is the only producer. Skip empty worker jobs
+                        # and SQLite connections until a check queues an alert.
+                        if alerts_due:
+                            pending[name] = pool.submit(bot.deliver)
                     elif name in ("system", "live"):
                         # psutil tracks CPU deltas per calling thread.
-                        save(name, tasks[name](), now)
+                        alerts_due = save(name, tasks[name](), now)
                     elif name in tasks:
                         pending[name] = pool.submit(tasks[name])
                     else:
-                        maintenance(name, now)
+                        alerts_due = maintenance(name, now) or alerts_due
                 except Exception:
                     logging.exception("Scheduled task failed (%s)", name)
             stop.wait(0.5)
