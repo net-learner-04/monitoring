@@ -26,8 +26,6 @@ esac
 for cmd in python3 systemctl stat; do
     command -v "$cmd" >/dev/null || die "Missing command: $cmd"
 done
-python3 -I -c 'import sys, venv, sqlite3; sys.exit(sys.version_info < (3, 9))' ||
-    die "Install Python 3.9+ with venv and SQLite support."
 # The collector retains its service restart privileges. Use a trusted checkout.
 owner=$(stat -c %u .)
 [[ $owner == 0 || $owner == "${SUDO_UID:-0}" ]] ||
@@ -37,6 +35,11 @@ for path in .venv .env monitor.db config.py monitoring.conf monitoring.conf.exam
 done
 
 printf 'Installing Monitoring in %s\n' "$app"
+# Existing virtual environments may use a different interpreter after an OS upgrade.
+runtime=$python
+[[ -x $runtime ]] || runtime=python3
+"$runtime" -I -c 'import sys, venv, sqlite3; sys.exit(sys.version_info < (3, 9))' ||
+    die "$runtime needs Python 3.9+ with venv and SQLite support."
 if [[ ! -x $python ]]; then
     python3 -I -m venv .venv || die "Cannot create the environment. Check the Python venv package."
 fi
